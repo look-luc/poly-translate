@@ -64,6 +64,23 @@ class MLPProjector(nn.Module):
         # output shape: (batch_size, seq_len, out_dim)
         return self.net(x)
 
+def load_loistic_pose_extractor(
+    backend="mediapipe_holistic",
+    static_image_mode=False,
+    model_complexity=1,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5,
+    smooth_landmarks=True
+):
+    extractor = {}
+    extractor["backend"] = backend
+    extractor["static image mode"] = static_image_mode
+
+    extractor["num body pts"] = 33
+    extractor["num hand pts"] = 21
+    EXTRACTOR.NUM_FACE_PTS = 468
+    EXTRACTOR.COORDS_PER_PT = 3
+
 class System:
     def __init__(self, config) -> None:
         self.system = {}
