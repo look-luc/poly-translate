@@ -56,3 +56,6 @@ class System:
 
         # 5. Custom Text-to-Pose module (to be trained/fine-tuned on target sign languages)
         self.text_to_pose_model = None
+
+    def train(self):
+        pass
