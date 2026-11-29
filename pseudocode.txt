@@ -26,8 +26,23 @@ BUILD_MULTIMODAL_SEQUENCE(
     RETURN INPUTS_EMBEDS, ATTENTION_MASK, LABELS
 
 
-FULL_TRAINING_STEP(BATCH, MODELS, OPTIMIZERS, STAGE, CONFIG):
+FULL_TRAINING_STEP(
+    BATCH,
+    MODELS,
+    OPTIMIZERS,
+    STAGE,
+    UNFREEZE_TOP_ASR_IN_STAGE2 = FALSE,
+    UNFREEZE_TOP_SIGN_IN_STAGE2 = FALSE,
+    AUDIO_POOL_STRIDE = 4,
+    SIGN_POOL_STRIDE = 2,
+    VEL_LOSS_WEIGHT = 0.5,
+    GRAD_CLIP_NORM = 1.0
+):
     # STAGE in {"ASR_ADAPT", "SIGN_ADAPT", "ALIGN_PROJECTORS", "JOINT_TRANSLATION", "TEXT_TO_POSE"}
+
+    # Derive model dimensions & IDs directly instead of reading from CONFIG
+    LLM_HIDDEN_DIM = GET_HIDDEN_DIM(MODELS.llm_model.config)   # e.g., 5120
+    CTC_BLANK_ID   = GET_CTC_BLANK_ID(MODELS.asr_processor)
 
     # -------------------------------------------------------------------------
     # 1. Reset trainability flags & zero gradients for active optimizers
@@ -37,35 +52,35 @@ FULL_TRAINING_STEP(BATCH, MODELS, OPTIMIZERS, STAGE, CONFIG):
     IF STAGE == "ASR_ADAPT":
         SET_TRAINABLE(MODELS.asr_model.upper_layers, TRUE)
         SET_TRAINABLE(MODELS.ctc_head, TRUE)
-        ACTIVE_OPT = OPTIMIZERS.asr
+        ACTIVE_OPT    = OPTIMIZERS.asr
         ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.asr_model, MODELS.ctc_head)
 
     ELIF STAGE == "SIGN_ADAPT":
         SET_TRAINABLE(MODELS.sign_video_model.top_encoder_blocks, TRUE)
         SET_TRAINABLE(MODELS.sign_head, TRUE)
-        ACTIVE_OPT = OPTIMIZERS.sign
+        ACTIVE_OPT    = OPTIMIZERS.sign
         ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.sign_video_model, MODELS.sign_head)
 
     ELIF STAGE == "ALIGN_PROJECTORS":
         SET_TRAINABLE(MODELS.audio_projector, TRUE)
         SET_TRAINABLE(MODELS.sign_projector,  TRUE)
-        ACTIVE_OPT = OPTIMIZERS.stage1
+        ACTIVE_OPT    = OPTIMIZERS.stage1
         ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.audio_projector, MODELS.sign_projector)
 
     ELIF STAGE == "JOINT_TRANSLATION":
         SET_TRAINABLE(MODELS.audio_projector, TRUE)
         SET_TRAINABLE(MODELS.sign_projector,  TRUE)
         SET_TRAINABLE(MODELS.llm_model.lora_adapters, TRUE)
-        IF CONFIG.UNFREEZE_TOP_ASR_IN_STAGE2:
+        IF UNFREEZE_TOP_ASR_IN_STAGE2:
             SET_TRAINABLE(MODELS.asr_model.upper_layers, TRUE)
-        IF CONFIG.UNFREEZE_TOP_SIGN_IN_STAGE2:
+        IF UNFREEZE_TOP_SIGN_IN_STAGE2:
             SET_TRAINABLE(MODELS.sign_video_model.top_encoder_blocks, TRUE)
-        ACTIVE_OPT = OPTIMIZERS.stage2
+        ACTIVE_OPT    = OPTIMIZERS.stage2
         ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS)
 
     ELIF STAGE == "TEXT_TO_POSE":
         SET_TRAINABLE(MODELS.text_to_pose_model, TRUE)
-        ACTIVE_OPT = OPTIMIZERS.stage3
+        ACTIVE_OPT    = OPTIMIZERS.stage3
         ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.text_to_pose_model)
 
     ELSE:
@@ -93,7 +108,7 @@ FULL_TRAINING_STEP(BATCH, MODELS, OPTIMIZERS, STAGE, CONFIG):
             targets        = BATCH.transcript_ids,
             input_lengths  = IN_LENS,
             target_lengths = TGT_LENS,
-            blank_id       = CONFIG.CTC_BLANK_ID,
+            blank_id       = CTC_BLANK_ID,
             zero_infinity  = TRUE
         )
 
@@ -117,7 +132,7 @@ FULL_TRAINING_STEP(BATCH, MODELS, OPTIMIZERS, STAGE, CONFIG):
             AUDIO_IN = MODELS.asr_feature_extractor(
                 BATCH.audio_wav, sampling_rate=16000, return_tensors="pt", padding=TRUE
             )
-            IF STAGE == "ALIGN_PROJECTORS" OR NOT CONFIG.UNFREEZE_TOP_ASR_IN_STAGE2:
+            IF STAGE == "ALIGN_PROJECTORS" OR NOT UNFREEZE_TOP_ASR_IN_STAGE2:
                 WITH NO_GRAD():
                     A_FEATS = MODELS.asr_model(
                         input_features = AUDIO_IN.input_features,
@@ -128,21 +143,21 @@ FULL_TRAINING_STEP(BATCH, MODELS, OPTIMIZERS, STAGE, CONFIG):
                     input_features = AUDIO_IN.input_features,
                     attention_mask = AUDIO_IN.attention_mask
                 ).last_hidden_state
-            A_EMBEDS = MODELS.audio_projector(TEMPORAL_POOL(A_FEATS, STRIDE=CONFIG.AUDIO_POOL_STRIDE))
+            A_EMBEDS = MODELS.audio_projector(TEMPORAL_POOL(A_FEATS, STRIDE=AUDIO_POOL_STRIDE))
         ELSE:
-            A_EMBEDS = EMPTY_TENSOR([BATCH.size, 0, CONFIG.LLM_HIDDEN_DIM], DEVICE=MODELS.device)
+            A_EMBEDS = EMPTY_TENSOR([BATCH.size, 0, LLM_HIDDEN_DIM], DEVICE=MODELS.device)
 
         # Encode sign video if present
         IF BATCH.has_video:
             VID_IN = MODELS.sign_image_processor(BATCH.video_clips, return_tensors="pt")
-            IF STAGE == "ALIGN_PROJECTORS" OR NOT CONFIG.UNFREEZE_TOP_SIGN_IN_STAGE2:
+            IF STAGE == "ALIGN_PROJECTORS" OR NOT UNFREEZE_TOP_SIGN_IN_STAGE2:
                 WITH NO_GRAD():
                     V_FEATS = MODELS.sign_video_model(pixel_values=VID_IN.pixel_values).last_hidden_state
             ELSE:
                 V_FEATS = MODELS.sign_video_model(pixel_values=VID_IN.pixel_values).last_hidden_state
-            V_EMBEDS = MODELS.sign_projector(TEMPORAL_POOL(V_FEATS, STRIDE=CONFIG.SIGN_POOL_STRIDE))
+            V_EMBEDS = MODELS.sign_projector(TEMPORAL_POOL(V_FEATS, STRIDE=SIGN_POOL_STRIDE))
         ELSE:
-            V_EMBEDS = EMPTY_TENSOR([BATCH.size, 0, CONFIG.LLM_HIDDEN_DIM], DEVICE=MODELS.device)
+            V_EMBEDS = EMPTY_TENSOR([BATCH.size, 0, LLM_HIDDEN_DIM], DEVICE=MODELS.device)
 
         # Embed prompt & target text tokens
         WITH NO_GRAD():
@@ -190,13 +205,13 @@ FULL_TRAINING_STEP(BATCH, MODELS, OPTIMIZERS, STAGE, CONFIG):
         VEL_MASK = BATCH.pose_mask[:, 1:] * BATCH.pose_mask[:, :-1]
         VEL_LOSS = MASKED_L1(PRED_VEL, TGT_VEL, VEL_MASK)
 
-        LOSS = COORD_LOSS + CONFIG.VEL_LOSS_WEIGHT * VEL_LOSS
+        LOSS = COORD_LOSS + VEL_LOSS_WEIGHT * VEL_LOSS
 
     # -------------------------------------------------------------------------
     # 3. Backpropagation, gradient clipping, and optimizer step
     # -------------------------------------------------------------------------
     LOSS.BACKWARD()
-    CLIP_GRAD_NORM(ACTIVE_PARAMS, MAX_NORM=CONFIG.GRAD_CLIP_NORM)
+    CLIP_GRAD_NORM(ACTIVE_PARAMS, MAX_NORM=GRAD_CLIP_NORM)
     ACTIVE_OPT.STEP()
 
     RETURN {

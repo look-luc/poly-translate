@@ -1,5 +1,9 @@
+from types import ModuleType
+
 import torch
 import torch.nn as nn
+import torch.optim as optim
+from torch.optim import Optimizer
 from transformers import (
     AutoFeatureExtractor,
     AutoModelForMultimodalLM,
@@ -57,5 +61,96 @@ class System:
         # 5. Custom Text-to-Pose module (to be trained/fine-tuned on target sign languages)
         self.text_to_pose_model = None
 
-    def train(self):
+    def _build_attention_mask(
+        self,
+        prefix_embeds: torch.Tensor,
+        audio_embeds: torch.Tensor,
+        sign_embeds: torch.Tensor,
+        target_embeds: torch.Tensor,
+        label_mask: torch.Tensor,
+        prefix_mask: torch.Tensor | None = None,
+        audio_mask: torch.Tensor | None = None,
+        sign_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Builds a [B, L_total] attention mask (1 = attend, 0 = ignore) matching:
+        concat([prefix_embeds, audio_embeds, sign_embeds, target_embeds], dim=1).
+        """
+        batch_size = prefix_embeds.shape[0]
+        dtype = label_mask.dtype
+        device = label_mask.device
+
+        if prefix_mask is None:
+            prefix_mask = torch.ones(
+                (batch_size, prefix_embeds.shape[1]), dtype=dtype, device=device
+            )
+        if audio_mask is None:
+            audio_mask = torch.ones(
+                (batch_size, audio_embeds.shape[1]), dtype=dtype, device=device
+            )
+        if sign_mask is None:
+            sign_mask = torch.ones(
+                (batch_size, sign_embeds.shape[1]), dtype=dtype, device=device
+            )
+
+        # Note: if label_mask is 0 only for *unsupervised* target tokens that should still
+        # be attended to as context (rather than padding), pass a separate target_valid_mask.
+        target_mask = label_mask.to(dtype=dtype, device=device)
+
+        return torch.cat([prefix_mask, audio_mask, sign_mask, target_mask], dim=1)
+
+    def _multimodal_sequence(
+        self,
+        prefix_embeds,      # [B, L_pre, D_llm]
+        audio_embeds,       # [B, L_aud, D_llm] (or empty if audio absent)
+        sign_embeds,        # [B, L_sgn, D_llm] (or empty if video absent)
+        target_embeds,      # [B, L_tgt, D_llm]
+        target_ids,         # [B, L_tgt]
+        label_mask, # [B, L_tgt] (1 for supervised target tokens, 0 for padding)
+        ignore_idx = -100
+    ):
+        input_embeds = torch.concat(
+            [prefix_embeds, audio_embeds, sign_embeds, target_embeds],
+            dim=1
+        )
+
+        pre_len = prefix_embeds.shape[1]
+        aud_len = audio_embeds.shape[1]
+        sgn_len = sign_embeds.shape[1]
+        target_len = target_ids.shape[1]
+
+        non_target_lables = torch.full(
+            size=(prefix_embeds.shape[0], pre_len + aud_len + sgn_len),
+            fill_value=ignore_idx,
+            dtype=torch.long,
+            device=prefix_embeds.device
+        )
+
+        supervised_target_labels = torch.where(label_mask == 1, target_ids, ignore_idx)
+        labels = torch.concat(
+            [non_target_lables, supervised_target_labels, target_embeds, label_mask]
+        )
+
+        atten_mask = self._build_attention_mask(
+            prefix_embeds,
+            audio_embeds,
+            sign_embeds,
+            target_embeds,
+            label_mask
+        )
+
+        return input_embeds, atten_mask, labels
+
+    def train(
+        self,
+        models,
+        optimizer: type[Optimizer]|None,
+        stage,
+        UNFREEZE_TOP_ASR_IN_STAGE2 = FALSE,
+        UNFREEZE_TOP_SIGN_IN_STAGE2 = FALSE,
+        AUDIO_POOL_STRIDE = 4,
+        SIGN_POOL_STRIDE = 2,
+        VEL_LOSS_WEIGHT = 0.5,
+        GRAD_CLIP_NORM = 1.0
+    ):
         pass
