@@ -36,15 +36,16 @@ class System:
         # 2. Speech encoder (w2v-bert-2.0 outputs frame-level hidden states)
         self.asr_feature_extractor = AutoFeatureExtractor.from_pretrained(asr_model)
         self.asr_model = Wav2Vec2BertModel.from_pretrained(asr_model).to(self.device)
+        self.processor = AutoProcessor.from_pretrained(asr_model)
 
         # 3. Continuous video encoder (use VideoMAEModel for features, not PreTraining)
         self.sign_image_processor = VideoMAEImageProcessor.from_pretrained(sign_lang_model)
         self.sign_video_model = VideoMAEModel.from_pretrained(sign_lang_model).to(self.device)
 
         # 4. Trainable projectors into Qwen3.6-27B's hidden space (5120)
-        llm_hidden_dim = self.llm_model.config.text_config.hidden_size
-        asr_hidden_dim = self.asr_model.config.hidden_size
-        vid_hidden_dim = self.sign_video_model.config.hidden_size
+        self.llm_hidden_dim = self.llm_model.config.text_config.hidden_size
+        self.asr_hidden_dim = self.asr_model.config.hidden_size
+        self.vid_hidden_dim = self.sign_video_model.config.hidden_size
 
         self.audio_projector = nn.Sequential(
             nn.Linear(asr_hidden_dim, llm_hidden_dim),
@@ -143,14 +144,30 @@ class System:
 
     def train(
         self,
-        models,
-        optimizer: type[Optimizer]|None,
-        stage,
-        UNFREEZE_TOP_ASR_IN_STAGE2 = FALSE,
-        UNFREEZE_TOP_SIGN_IN_STAGE2 = FALSE,
-        AUDIO_POOL_STRIDE = 4,
-        SIGN_POOL_STRIDE = 2,
-        VEL_LOSS_WEIGHT = 0.5,
-        GRAD_CLIP_NORM = 1.0
+        data,
+        batch_size:int=32,
+        optimizer: type[Optimizer]|None = None,
+        lr=1e-3,
+        weight_decay:float=0.01,
+        unfreeze_top_asr:bool = False,
+        unfreeze_top_sign:bool = False,
+        audio_pool_stride:int = 4,
+        sign_pool_stride:int = 2,
+        vel_loss_weight:float = 0.5,
+        grad_clip_norm:float = 1.0
     ):
-        pass
+        if optimizer is None:
+            optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+        hidden_dim = self.llm_hidden_dim
+
+        for attr in ("blank_token_id", "pad_token_id", "bos_token_id", "eos_token_id"):
+            token_id = getattr(self.processor.tokenizer, attr, None)
+            if token_id is not None:
+                ctc_blanc_id = int(token_id)
+
+        self.llm_model.train()
+        self.asr_model.train()
+        self.sign_video_model.train()
+
+        optimizer.zero_grad()
