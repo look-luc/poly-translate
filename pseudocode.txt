@@ -1,220 +1,147 @@
-BUILD_MULTIMODAL_SEQUENCE(
-    PREFIX_EMBEDS,      # [B, L_pre, D_llm]
-    AUDIO_EMBEDS,       # [B, L_aud, D_llm] (or empty if audio absent)
-    SIGN_EMBEDS,        # [B, L_sgn, D_llm] (or empty if video absent)
-    TARGET_EMBEDS,      # [B, L_tgt, D_llm]
-    TARGET_IDS,         # [B, L_tgt]
-    LABEL_MASK,         # [B, L_tgt] (1 for supervised target tokens, 0 for padding)
-    IGNORE_INDEX = -100
-):
-    INPUTS_EMBEDS = CONCAT([PREFIX_EMBEDS, AUDIO_EMBEDS, SIGN_EMBEDS, TARGET_EMBEDS], DIM=1)
+POOL_MEAN_TIME(FEAT, STRIDE)
+    // FEAT has shape [B, T, D]
+    IF STRIDE <= 1
+        RETURN FEAT
+    T_TRIMMED = (T // STRIDE) * STRIDE
+    IF T_TRIMMED == 0
+        RETURN MEAN(FEAT, DIM=1, KEEP_DIM=TRUE)
+    TRIMMED = FEAT[:, 0:T_TRIMMED, :]
+    RETURN MEAN(RESHAPE(TRIMMED, [B, T_TRIMMED // STRIDE, STRIDE, D]), DIM=2)
 
-    # Mask out all non-target tokens (prefix, audio, sign) so loss only hits target tokens
-    PRE_LEN = PREFIX_EMBEDS.shape[1]
-    AUD_LEN = AUDIO_EMBEDS.shape[1]
-    SGN_LEN = SIGN_EMBEDS.shape[1]
-    TGT_LEN = TARGET_IDS.shape[1]
+POOL_MASK_TIME(MASK, STRIDE, TARGET_LEN)
+    IF MASK == NULL
+        RETURN NULL
+    IF STRIDE <= 1
+        RETURN MASK[:, 0:TARGET_LEN]
+    T = MASK.SHAPE[1]
+    T_TRIMMED = (T // STRIDE) * STRIDE
+    IF T_TRIMMED == 0
+        RETURN MAX(MASK, DIM=1, KEEP_DIM=TRUE)
+    TRIMMED = MASK[:, 0:T_TRIMMED]
+    POOLED = MAX(RESHAPE(TRIMMED, [MASK.SHAPE[0], T_TRIMMED // STRIDE, STRIDE]), DIM=2)
+    RETURN POOLED[:, 0:TARGET_LEN]
 
-    NON_TARGET_LABELS = FILL([PREFIX_EMBEDS.shape[0], PRE_LEN + AUD_LEN + SGN_LEN], IGNORE_INDEX)
-    SUPERVISED_TGT_LABELS = WHERE(LABEL_MASK == 1, TARGET_IDS, IGNORE_INDEX)
-    LABELS = CONCAT([NON_TARGET_LABELS, SUPERVISED_TGT_LABELS], DIM=1)
+SET_END_TO_END_PARAMS(SYSTEM, LR_BACKBONE, LR_HEADS, WEIGHT_DECAY)
+    // _build_attention_mask and _multimodal_sequence are helper methods without weights
+    BACKBONE_PARAMS = []
+    HEAD_PARAMS = []
 
-    ATTENTION_MASK = BUILD_ATTENTION_MASK(
-        PREFIX_EMBEDS, AUDIO_EMBEDS, SIGN_EMBEDS, TARGET_EMBEDS, LABEL_MASK
-    )
+    FOR EACH PARAM IN SYSTEM.ASR_MODEL.PARAMETERS()
+        PARAM.REQUIRES_GRAD = TRUE
+        APPEND(BACKBONE_PARAMS, PARAM)
 
-    RETURN INPUTS_EMBEDS, ATTENTION_MASK, LABELS
+    FOR EACH PARAM IN SYSTEM.SIGN_VIDEO_MODEL.PARAMETERS()
+        PARAM.REQUIRES_GRAD = TRUE
+        APPEND(BACKBONE_PARAMS, PARAM)
 
+    FOR EACH PARAM IN SYSTEM.LLM_MODEL.PARAMETERS()
+        PARAM.REQUIRES_GRAD = TRUE
+        APPEND(BACKBONE_PARAMS, PARAM)
 
-FULL_TRAINING_STEP(
-    BATCH,
-    MODELS,
-    OPTIMIZERS,
-    STAGE,
-    UNFREEZE_TOP_ASR_IN_STAGE2 = FALSE,
-    UNFREEZE_TOP_SIGN_IN_STAGE2 = FALSE,
-    AUDIO_POOL_STRIDE = 4,
-    SIGN_POOL_STRIDE = 2,
-    VEL_LOSS_WEIGHT = 0.5,
-    GRAD_CLIP_NORM = 1.0
-):
-    # STAGE in {"ASR_ADAPT", "SIGN_ADAPT", "ALIGN_PROJECTORS", "JOINT_TRANSLATION", "TEXT_TO_POSE"}
+    FOR EACH PARAM IN SYSTEM.AUDIO_PROJECTOR.PARAMETERS()
+        PARAM.REQUIRES_GRAD = TRUE
+        APPEND(HEAD_PARAMS, PARAM)
 
-    # Derive model dimensions & IDs directly instead of reading from CONFIG
-    LLM_HIDDEN_DIM = GET_HIDDEN_DIM(MODELS.llm_model.config)   # e.g., 5120
-    CTC_BLANK_ID   = GET_CTC_BLANK_ID(MODELS.asr_processor)
+    FOR EACH PARAM IN SYSTEM.SIGN_PROJECTOR.PARAMETERS()
+        PARAM.REQUIRES_GRAD = TRUE
+        APPEND(HEAD_PARAMS, PARAM)
 
-    # -------------------------------------------------------------------------
-    # 1. Reset trainability flags & zero gradients for active optimizers
-    # -------------------------------------------------------------------------
-    SET_ALL_TRAINABLE(MODELS, FALSE)
+    IF SYSTEM.TEXT_TO_POSE_MODEL != NULL
+        FOR EACH PARAM IN SYSTEM.TEXT_TO_POSE_MODEL.PARAMETERS()
+            PARAM.REQUIRES_GRAD = TRUE
+            APPEND(HEAD_PARAMS, PARAM)
 
-    IF STAGE == "ASR_ADAPT":
-        SET_TRAINABLE(MODELS.asr_model.upper_layers, TRUE)
-        SET_TRAINABLE(MODELS.ctc_head, TRUE)
-        ACTIVE_OPT    = OPTIMIZERS.asr
-        ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.asr_model, MODELS.ctc_head)
+    ALL_PARAMS = BACKBONE_PARAMS + HEAD_PARAMS
+    OPTIMIZER = ADAMW([
+        {"params": BACKBONE_PARAMS, "lr": LR_BACKBONE, "weight_decay": WEIGHT_DECAY},
+        {"params": HEAD_PARAMS, "lr": LR_HEADS, "weight_decay": WEIGHT_DECAY}
+    ])
+    RETURN OPTIMIZER, ALL_PARAMS
 
-    ELIF STAGE == "SIGN_ADAPT":
-        SET_TRAINABLE(MODELS.sign_video_model.top_encoder_blocks, TRUE)
-        SET_TRAINABLE(MODELS.sign_head, TRUE)
-        ACTIVE_OPT    = OPTIMIZERS.sign
-        ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.sign_video_model, MODELS.sign_head)
+TRAIN(SELF, DATA, BATCH_SIZE=32, OPTIMIZER=NULL, LR=1e-3, WEIGHT_DECAY=0.01, UNFREEZE_TOP_ASR=TRUE, UNFREEZE_TOP_SIGN=TRUE, AUDIO_POOL_STRIDE=4, SIGN_POOL_STRIDE=2, VEL_LOSS_WEIGHT=0.5, GRAD_CLIP_NORM=1.0, EPOCHS=1, IGNORE_IDX=-100)
+    LR_BACKBONE = LR * 0.1
+    LR_HEADS = LR
 
-    ELIF STAGE == "ALIGN_PROJECTORS":
-        SET_TRAINABLE(MODELS.audio_projector, TRUE)
-        SET_TRAINABLE(MODELS.sign_projector,  TRUE)
-        ACTIVE_OPT    = OPTIMIZERS.stage1
-        ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.audio_projector, MODELS.sign_projector)
+    IF OPTIMIZER == NULL
+        OPTIMIZER, ALL_PARAMS = SET_END_TO_END_PARAMS(SELF, LR_BACKBONE, LR_HEADS, WEIGHT_DECAY)
+    ELSE IF IS_CLASS(OPTIMIZER)
+        _, ALL_PARAMS = SET_END_TO_END_PARAMS(SELF, LR_BACKBONE, LR_HEADS, WEIGHT_DECAY)
+        OPTIMIZER = OPTIMIZER([
+            {"params": ALL_PARAMS, "lr": LR, "weight_decay": WEIGHT_DECAY}
+        ])
+    ELSE
+        _, ALL_PARAMS = SET_END_TO_END_PARAMS(SELF, LR_BACKBONE, LR_HEADS, WEIGHT_DECAY)
 
-    ELIF STAGE == "JOINT_TRANSLATION":
-        SET_TRAINABLE(MODELS.audio_projector, TRUE)
-        SET_TRAINABLE(MODELS.sign_projector,  TRUE)
-        SET_TRAINABLE(MODELS.llm_model.lora_adapters, TRUE)
-        IF UNFREEZE_TOP_ASR_IN_STAGE2:
-            SET_TRAINABLE(MODELS.asr_model.upper_layers, TRUE)
-        IF UNFREEZE_TOP_SIGN_IN_STAGE2:
-            SET_TRAINABLE(MODELS.sign_video_model.top_encoder_blocks, TRUE)
-        ACTIVE_OPT    = OPTIMIZERS.stage2
-        ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS)
+    HIDDEN_DIM = SELF.LLM_HIDDEN_DIM
+    LOADER = DATALOADER(DATA, BATCH_SIZE=BATCH_SIZE, SHUFFLE=TRUE)
 
-    ELIF STAGE == "TEXT_TO_POSE":
-        SET_TRAINABLE(MODELS.text_to_pose_model, TRUE)
-        ACTIVE_OPT    = OPTIMIZERS.stage3
-        ACTIVE_PARAMS = TRAINABLE_PARAMS(MODELS.text_to_pose_model)
+    SELF.LLM_MODEL.TRAIN()
+    SELF.ASR_MODEL.TRAIN()
+    SELF.SIGN_VIDEO_MODEL.TRAIN()
+    SELF.AUDIO_PROJECTOR.TRAIN()
+    SELF.SIGN_PROJECTOR.TRAIN()
+    IF SELF.TEXT_TO_POSE_MODEL != NULL
+        SELF.TEXT_TO_POSE_MODEL.TRAIN()
 
-    ELSE:
-        RAISE ValueError("Unknown training stage: " + STAGE)
+    FOR EPOCH = 1 TO EPOCHS
+        FOR EACH BATCH IN LOADER
+            OPTIMIZER.ZERO_GRAD()
 
-    ACTIVE_OPT.ZERO_GRAD()
+            WITH AUTOCAST(DEVICE_TYPE=SELF.DEVICE, DTYPE=BFLOAT16, ENABLED=(SELF.DEVICE == "cuda"))
+                IF BATCH.AUDIO_INPUT_FEATURES != NULL
+                    AUDIO_IN = BATCH.AUDIO_INPUT_FEATURES.TO(SELF.DEVICE)
+                    AUDIO_IN_MASK = BATCH.AUDIO_ATTENTION_MASK.TO(SELF.DEVICE) IF BATCH.AUDIO_ATTENTION_MASK != NULL ELSE NULL
+                    ASR_OUT = SELF.ASR_MODEL(INPUT_FEATURES=AUDIO_IN, ATTENTION_MASK=AUDIO_IN_MASK)
+                    AUDIO_POOLED = POOL_MEAN_TIME(ASR_OUT.LAST_HIDDEN_STATE, AUDIO_POOL_STRIDE)
+                    AUDIO_EMBEDS = SELF.AUDIO_PROJECTOR(AUDIO_POOLED)
+                    AUDIO_MASK = POOL_MASK_TIME(AUDIO_IN_MASK, AUDIO_POOL_STRIDE, AUDIO_EMBEDS.SHAPE[1])
+                ELSE
+                    AUDIO_EMBEDS = ZEROS([BATCH.PREFIX_EMBEDS.SHAPE[0], 0, HIDDEN_DIM], DEVICE=SELF.DEVICE)
+                    AUDIO_MASK = NULL
 
-    # -------------------------------------------------------------------------
-    # 2. Forward pass & loss computation per stage
-    # -------------------------------------------------------------------------
-    IF STAGE == "ASR_ADAPT":
-        AUDIO_IN = MODELS.asr_feature_extractor(
-            BATCH.audio_wav, sampling_rate=16000, return_tensors="pt", padding=TRUE
-        )
-        ASR_OUT = MODELS.asr_model(
-            input_features = AUDIO_IN.input_features,
-            attention_mask = AUDIO_IN.attention_mask
-        )
-        LOG_PROBS = LOG_SOFTMAX(MODELS.ctc_head(ASR_OUT.last_hidden_state), DIM=-1)
-        IN_LENS   = COMPUTE_CTC_INPUT_LENGTHS(AUDIO_IN.attention_mask, ASR_OUT.last_hidden_state.shape[1])
-        TGT_LENS  = BATCH.transcript_mask.SUM(DIM=-1)
+                IF BATCH.PIXEL_VALUES_VIDEOS != NULL
+                    VID_IN = BATCH.PIXEL_VALUES_VIDEOS.TO(SELF.DEVICE)
+                    VID_OUT = SELF.SIGN_VIDEO_MODEL(PIXEL_VALUES=VID_IN)
+                    SIGN_POOLED = POOL_MEAN_TIME(VID_OUT.LAST_HIDDEN_STATE, SIGN_POOL_STRIDE)
+                    SIGN_EMBEDS = SELF.SIGN_PROJECTOR(SIGN_POOLED)
+                    SIGN_MASK = ONES([BATCH.PREFIX_EMBEDS.SHAPE[0], SIGN_EMBEDS.SHAPE[1]], DTYPE=INT64, DEVICE=SELF.DEVICE)
+                ELSE
+                    SIGN_EMBEDS = ZEROS([BATCH.PREFIX_EMBEDS.SHAPE[0], 0, HIDDEN_DIM], DEVICE=SELF.DEVICE)
+                    SIGN_MASK = NULL
 
-        LOSS = CTC_LOSS(
-            log_probs      = LOG_PROBS.TRANSPOSE(0, 1),
-            targets        = BATCH.transcript_ids,
-            input_lengths  = IN_LENS,
-            target_lengths = TGT_LENS,
-            blank_id       = CTC_BLANK_ID,
-            zero_infinity  = TRUE
-        )
+                PREFIX_EMBEDS = BATCH.PREFIX_EMBEDS.TO(SELF.DEVICE)
+                TARGET_EMBEDS = BATCH.TARGET_EMBEDS.TO(SELF.DEVICE)
+                TARGET_IDS = BATCH.TARGET_IDS.TO(SELF.DEVICE)
+                LABEL_MASK = BATCH.LABEL_MASK.TO(SELF.DEVICE)
 
-    ELIF STAGE == "SIGN_ADAPT":
-        AUG_CLIPS = APPLY_SIGN_AUGMENTATIONS(
-            BATCH.video_clips,
-            allow_horizontal_flip = FALSE,
-            color_jitter = TRUE,
-            temporal_crop = TRUE
-        )
-        VID_IN  = MODELS.sign_image_processor(AUG_CLIPS, return_tensors="pt")
-        VID_OUT = MODELS.sign_video_model(pixel_values=VID_IN.pixel_values)
-        POOLED  = MEAN_POOL(VID_OUT.last_hidden_state, DIM=1)
-        LOGITS  = MODELS.sign_head(POOLED)
+                INPUT_EMBEDS, ATTN_MASK, LABELS = SELF._MULTIMODAL_SEQUENCE(
+                    PREFIX_EMBEDS,
+                    AUDIO_EMBEDS,
+                    SIGN_EMBEDS,
+                    TARGET_EMBEDS,
+                    TARGET_IDS,
+                    LABEL_MASK,
+                    IGNORE_IDX=IGNORE_IDX
+                )
 
-        LOSS = CROSS_ENTROPY_WITH_MASK(LOGITS, BATCH.target_gloss_or_text_ids, BATCH.label_mask)
+                LLM_OUT = SELF.LLM_MODEL(
+                    INPUTS_EMBEDS=INPUT_EMBEDS,
+                    ATTENTION_MASK=ATTN_MASK,
+                    LABELS=LABELS
+                )
+                LOSS = LLM_OUT.LOSS
 
-    ELIF STAGE IN ("ALIGN_PROJECTORS", "JOINT_TRANSLATION"):
-        # Encode audio if present
-        IF BATCH.has_audio:
-            AUDIO_IN = MODELS.asr_feature_extractor(
-                BATCH.audio_wav, sampling_rate=16000, return_tensors="pt", padding=TRUE
-            )
-            IF STAGE == "ALIGN_PROJECTORS" OR NOT UNFREEZE_TOP_ASR_IN_STAGE2:
-                WITH NO_GRAD():
-                    A_FEATS = MODELS.asr_model(
-                        input_features = AUDIO_IN.input_features,
-                        attention_mask = AUDIO_IN.attention_mask
-                    ).last_hidden_state
-            ELSE:
-                A_FEATS = MODELS.asr_model(
-                    input_features = AUDIO_IN.input_features,
-                    attention_mask = AUDIO_IN.attention_mask
-                ).last_hidden_state
-            A_EMBEDS = MODELS.audio_projector(TEMPORAL_POOL(A_FEATS, STRIDE=AUDIO_POOL_STRIDE))
-        ELSE:
-            A_EMBEDS = EMPTY_TENSOR([BATCH.size, 0, LLM_HIDDEN_DIM], DEVICE=MODELS.device)
+                IF SELF.TEXT_TO_POSE_MODEL != NULL AND BATCH.TARGET_POSE != NULL
+                    POSE_IN = BATCH.POSE_INPUT.TO(SELF.DEVICE)
+                    TARGET_POSE = BATCH.TARGET_POSE.TO(SELF.DEVICE)
+                    PRED_POSE = SELF.TEXT_TO_POSE_MODEL(POSE_IN)
+                    POSE_LOSS = MSE(PRED_POSE, TARGET_POSE)
+                    VEL_LOSS = MSE(
+                        PRED_POSE[:, 1:, :] - PRED_POSE[:, :-1, :],
+                        TARGET_POSE[:, 1:, :] - TARGET_POSE[:, :-1, :]
+                    )
+                    LOSS = LOSS + POSE_LOSS + VEL_LOSS_WEIGHT * VEL_LOSS
 
-        # Encode sign video if present
-        IF BATCH.has_video:
-            VID_IN = MODELS.sign_image_processor(BATCH.video_clips, return_tensors="pt")
-            IF STAGE == "ALIGN_PROJECTORS" OR NOT UNFREEZE_TOP_SIGN_IN_STAGE2:
-                WITH NO_GRAD():
-                    V_FEATS = MODELS.sign_video_model(pixel_values=VID_IN.pixel_values).last_hidden_state
-            ELSE:
-                V_FEATS = MODELS.sign_video_model(pixel_values=VID_IN.pixel_values).last_hidden_state
-            V_EMBEDS = MODELS.sign_projector(TEMPORAL_POOL(V_FEATS, STRIDE=SIGN_POOL_STRIDE))
-        ELSE:
-            V_EMBEDS = EMPTY_TENSOR([BATCH.size, 0, LLM_HIDDEN_DIM], DEVICE=MODELS.device)
-
-        # Embed prompt & target text tokens
-        WITH NO_GRAD():
-            PREFIX_EMBEDS = MODELS.llm_model.GET_INPUT_EMBEDDINGS(BATCH.prompt_ids)
-            TARGET_EMBEDS = MODELS.llm_model.GET_INPUT_EMBEDDINGS(BATCH.target_text_ids)
-
-        INPUTS_EMBEDS, ATTN_MASK, LABELS = BUILD_MULTIMODAL_SEQUENCE(
-            PREFIX_EMBEDS = PREFIX_EMBEDS,
-            AUDIO_EMBEDS  = A_EMBEDS,
-            SIGN_EMBEDS   = V_EMBEDS,
-            TARGET_EMBEDS = TARGET_EMBEDS,
-            TARGET_IDS    = BATCH.target_text_ids,
-            LABEL_MASK    = BATCH.label_mask,
-            IGNORE_INDEX  = -100
-        )
-
-        LLM_OUT = MODELS.llm_model(
-            inputs_embeds  = INPUTS_EMBEDS,
-            attention_mask = ATTN_MASK,
-            labels         = LABELS
-        )
-        LOSS = APPLY_SAMPLE_WEIGHTS(LLM_OUT.loss, BATCH.lang_weights)
-
-    ELIF STAGE == "TEXT_TO_POSE":
-        COND_TOKENS = TOKENIZE_WITH_SIGN_TAG(BATCH.target_text, BATCH.sign_lang_id)
-        WITH NO_GRAD():
-            LLM_OUT = MODELS.llm_model(
-                input_ids            = COND_TOKENS.input_ids,
-                attention_mask       = COND_TOKENS.attention_mask,
-                output_hidden_states = TRUE
-            )
-            COND_HIDDEN = LLM_OUT.hidden_states[-1]
-
-        PRED_POSE = MODELS.text_to_pose_model(
-            cond_hidden  = COND_HIDDEN,
-            cond_mask    = COND_TOKENS.attention_mask,
-            sign_lang_id = BATCH.sign_lang_id,
-            target_len   = BATCH.target_pose.shape[1]
-        )
-
-        COORD_LOSS = MASKED_SMOOTH_L1(PRED_POSE, BATCH.target_pose, BATCH.pose_mask)
-
-        PRED_VEL = PRED_POSE[:, 1:] - PRED_POSE[:, :-1]
-        TGT_VEL  = BATCH.target_pose[:, 1:] - BATCH.target_pose[:, :-1]
-        VEL_MASK = BATCH.pose_mask[:, 1:] * BATCH.pose_mask[:, :-1]
-        VEL_LOSS = MASKED_L1(PRED_VEL, TGT_VEL, VEL_MASK)
-
-        LOSS = COORD_LOSS + VEL_LOSS_WEIGHT * VEL_LOSS
-
-    # -------------------------------------------------------------------------
-    # 3. Backpropagation, gradient clipping, and optimizer step
-    # -------------------------------------------------------------------------
-    LOSS.BACKWARD()
-    CLIP_GRAD_NORM(ACTIVE_PARAMS, MAX_NORM=GRAD_CLIP_NORM)
-    ACTIVE_OPT.STEP()
-
-    RETURN {
-        "stage": STAGE,
-        "loss": LOSS.ITEM()
-    }
+            LOSS.BACKWARD()
+            CLIP_GRAD_NORM(ALL_PARAMS, GRAD_CLIP_NORM)
+            OPTIMIZER.STEP()
