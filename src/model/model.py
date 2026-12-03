@@ -196,7 +196,9 @@ class System:
         return pooled[:, :target_len]
 
     def _collect_end_to_end_params(
-        self, unfreeze_top_asr: bool = True, unfreeze_top_sign: bool = True
+        self,
+        unfreeze_top_asr: bool = True,
+        unfreeze_top_sign: bool = True
     ) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
         backbone_params: list[nn.Parameter] = []
         head_params: list[nn.Parameter] = []
@@ -275,7 +277,8 @@ class System:
 
         use_autocast = self.device == "cuda"
 
-        for _ in range(epochs):
+        loss = []
+        for epoch in range(epochs):
             for batch in loader:
                 opt.zero_grad()
 
@@ -372,6 +375,8 @@ class System:
                             target_pose_dev[:, 1:, :] - target_pose_dev[:, :-1, :],
                         )
                         loss = loss + pose_loss + vel_loss_weight * vel_loss
+                        print(f"epoch: {epoch+1}; loss: {loss:.2f}")
+                        loss.append(loss)
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
