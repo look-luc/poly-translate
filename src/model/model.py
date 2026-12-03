@@ -1,9 +1,10 @@
-from types import ModuleType
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.optim import Optimizer
+from torch.utils.data import DataLoader
 from transformers import (
     AutoFeatureExtractor,
     AutoModelForMultimodalLM,
@@ -21,7 +22,13 @@ class System:
         sign_lang_model: str = "MCG-NJU/videomae-base",
         llm_backbone_model_name: str = "Qwen/Qwen3.6-27B",
     ) -> None:
-        self.device: str = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+        self.device: str = (
+            "cuda"
+            if torch.cuda.is_available()
+            else "mps"
+            if torch.backends.mps.is_available()
+            else "cpu"
+        )
 
         # 1. Central multimodal LLM backbone
         self.llm_processor = AutoProcessor.from_pretrained(llm_backbone_model_name)
@@ -42,25 +49,25 @@ class System:
         self.sign_image_processor = VideoMAEImageProcessor.from_pretrained(sign_lang_model)
         self.sign_video_model = VideoMAEModel.from_pretrained(sign_lang_model).to(self.device)
 
-        # 4. Trainable projectors into Qwen3.6-27B's hidden space (5120)
+        # 4. Trainable projectors into Qwen3.6-27B's hidden space
         self.llm_hidden_dim = self.llm_model.config.text_config.hidden_size
         self.asr_hidden_dim = self.asr_model.config.hidden_size
         self.vid_hidden_dim = self.sign_video_model.config.hidden_size
 
         self.audio_projector = nn.Sequential(
-            nn.Linear(asr_hidden_dim, llm_hidden_dim),
+            nn.Linear(self.asr_hidden_dim, self.llm_hidden_dim),
             nn.GELU(),
-            nn.Linear(llm_hidden_dim, llm_hidden_dim),
+            nn.Linear(self.llm_hidden_dim, self.llm_hidden_dim),
         ).to(self.device)
 
         self.sign_projector = nn.Sequential(
-            nn.Linear(vid_hidden_dim, llm_hidden_dim),
+            nn.Linear(self.vid_hidden_dim, self.llm_hidden_dim),
             nn.GELU(),
-            nn.Linear(llm_hidden_dim, llm_hidden_dim),
+            nn.Linear(self.llm_hidden_dim, self.llm_hidden_dim),
         ).to(self.device)
 
         # 5. Custom Text-to-Pose module (to be trained/fine-tuned on target sign languages)
-        self.text_to_pose_model = None
+        self.text_to_pose_model: nn.Module | None = None
 
     def _build_attention_mask(
         self,
@@ -94,80 +101,278 @@ class System:
                 (batch_size, sign_embeds.shape[1]), dtype=dtype, device=device
             )
 
-        # Note: if label_mask is 0 only for *unsupervised* target tokens that should still
-        # be attended to as context (rather than padding), pass a separate target_valid_mask.
         target_mask = label_mask.to(dtype=dtype, device=device)
 
-        return torch.cat([prefix_mask, audio_mask, sign_mask, target_mask], dim=1)
+        return torch.cat(
+            [
+                prefix_mask.to(dtype=dtype, device=device),
+                audio_mask.to(dtype=dtype, device=device),
+                sign_mask.to(dtype=dtype, device=device),
+                target_mask,
+            ],
+            dim=1,
+        )
 
     def _multimodal_sequence(
         self,
-        prefix_embeds,      # [B, L_pre, D_llm]
-        audio_embeds,       # [B, L_aud, D_llm] (or empty if audio absent)
-        sign_embeds,        # [B, L_sgn, D_llm] (or empty if video absent)
-        target_embeds,      # [B, L_tgt, D_llm]
-        target_ids,         # [B, L_tgt]
-        label_mask, # [B, L_tgt] (1 for supervised target tokens, 0 for padding)
-        ignore_idx = -100
-    ):
-        input_embeds = torch.concat(
+        prefix_embeds: torch.Tensor,      # [B, L_pre, D_llm]
+        audio_embeds: torch.Tensor,       # [B, L_aud, D_llm]
+        sign_embeds: torch.Tensor,        # [B, L_sgn, D_llm]
+        target_embeds: torch.Tensor,      # [B, L_tgt, D_llm]
+        target_ids: torch.Tensor,         # [B, L_tgt]
+        label_mask: torch.Tensor,         # [B, L_tgt] (1 for supervised target tokens, 0 otherwise)
+        prefix_mask: torch.Tensor | None = None,
+        audio_mask: torch.Tensor | None = None,
+        sign_mask: torch.Tensor | None = None,
+        ignore_idx: int = -100,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        input_embeds = torch.cat(
             [prefix_embeds, audio_embeds, sign_embeds, target_embeds],
-            dim=1
+            dim=1,
         )
 
-        pre_len = prefix_embeds.shape[1]
-        aud_len = audio_embeds.shape[1]
-        sgn_len = sign_embeds.shape[1]
-        target_len = target_ids.shape[1]
+        batch_size = prefix_embeds.shape[0]
+        non_target_len = (
+            prefix_embeds.shape[1] + audio_embeds.shape[1] + sign_embeds.shape[1]
+        )
 
-        non_target_lables = torch.full(
-            size=(prefix_embeds.shape[0], pre_len + aud_len + sgn_len),
+        non_target_labels = torch.full(
+            size=(batch_size, non_target_len),
             fill_value=ignore_idx,
             dtype=torch.long,
-            device=prefix_embeds.device
+            device=input_embeds.device,
         )
 
-        supervised_target_labels = torch.where(label_mask == 1, target_ids, ignore_idx)
-        labels = torch.concat(
-            [non_target_lables, supervised_target_labels, target_embeds, label_mask]
+        supervised_target_labels = torch.where(
+            label_mask.to(device=input_embeds.device) == 1,
+            target_ids.to(dtype=torch.long, device=input_embeds.device),
+            ignore_idx,
         )
 
-        atten_mask = self._build_attention_mask(
-            prefix_embeds,
-            audio_embeds,
-            sign_embeds,
-            target_embeds,
-            label_mask
+        labels = torch.cat(
+            [non_target_labels, supervised_target_labels],
+            dim=1,
         )
 
-        return input_embeds, atten_mask, labels
+        attn_mask = self._build_attention_mask(
+            prefix_embeds=prefix_embeds,
+            audio_embeds=audio_embeds,
+            sign_embeds=sign_embeds,
+            target_embeds=target_embeds,
+            label_mask=label_mask,
+            prefix_mask=prefix_mask,
+            audio_mask=audio_mask,
+            sign_mask=sign_mask,
+        )
+
+        return input_embeds, attn_mask, labels
+
+    @staticmethod
+    def _pool_mean_time(feat: torch.Tensor, stride: int) -> torch.Tensor:
+        # feat: [B, T, D]
+        if stride <= 1:
+            return feat
+        batch_size, seq_len, hidden_size = feat.shape
+        trimmed_len = (seq_len // stride) * stride
+        if trimmed_len == 0:
+            return feat.mean(dim=1, keepdim=True)
+        trimmed = feat[:, :trimmed_len, :]
+        return trimmed.view(batch_size, trimmed_len // stride, stride, hidden_size).mean(dim=2)
+
+    @staticmethod
+    def _pool_mask_time(
+        mask: torch.Tensor | None, stride: int, target_len: int
+    ) -> torch.Tensor | None:
+        if mask is None:
+            return None
+        if stride <= 1:
+            return mask[:, :target_len]
+        batch_size, seq_len = mask.shape
+        trimmed_len = (seq_len // stride) * stride
+        if trimmed_len == 0:
+            return mask.max(dim=1, keepdim=True).values[:, :target_len]
+        trimmed = mask[:, :trimmed_len]
+        pooled = trimmed.view(batch_size, trimmed_len // stride, stride).max(dim=2).values
+        return pooled[:, :target_len]
+
+    def _collect_end_to_end_params(
+        self, unfreeze_top_asr: bool = True, unfreeze_top_sign: bool = True
+    ) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+        backbone_params: list[nn.Parameter] = []
+        head_params: list[nn.Parameter] = []
+
+        # Keep helper methods untouched; set requires_grad on model parameters for end-to-end training
+        for param in self.asr_model.parameters():
+            param.requires_grad = bool(unfreeze_top_asr)
+            if param.requires_grad:
+                backbone_params.append(param)
+
+        for param in self.sign_video_model.parameters():
+            param.requires_grad = bool(unfreeze_top_sign)
+            if param.requires_grad:
+                backbone_params.append(param)
+
+        for param in self.llm_model.parameters():
+            param.requires_grad = True
+            backbone_params.append(param)
+
+        for param in self.audio_projector.parameters():
+            param.requires_grad = True
+            head_params.append(param)
+
+        for param in self.sign_projector.parameters():
+            param.requires_grad = True
+            head_params.append(param)
+
+        if self.text_to_pose_model is not None:
+            for param in self.text_to_pose_model.parameters():
+                param.requires_grad = True
+                head_params.append(param)
+
+        return backbone_params, head_params
 
     def train(
         self,
         data,
-        batch_size:int=32,
-        optimizer: type[Optimizer]|None = None,
-        lr=1e-3,
-        weight_decay:float=0.01,
-        unfreeze_top_asr:bool = False,
-        unfreeze_top_sign:bool = False,
-        audio_pool_stride:int = 4,
-        sign_pool_stride:int = 2,
-        vel_loss_weight:float = 0.5,
-        grad_clip_norm:float = 1.0
-    ):
+        batch_size: int = 32,
+        optimizer: Optimizer | None = None,
+        lr: float = 1e-3,
+        weight_decay: float = 0.01,
+        unfreeze_top_asr: bool = True,
+        unfreeze_top_sign: bool = True,
+        audio_pool_stride: int = 4,
+        sign_pool_stride: int = 2,
+        vel_loss_weight: float = 0.5,
+        grad_clip_norm: float = 1.0,
+        epochs: int = 1,
+        ignore_idx: int = -100,
+    ) -> None:
+        backbone_params, head_params = self._collect_end_to_end_params(
+            unfreeze_top_asr=unfreeze_top_asr,
+            unfreeze_top_sign=unfreeze_top_sign,
+        )
+        trainable_params = backbone_params + head_params
+
         if optimizer is None:
-            optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+            opt: Optimizer = optim.AdamW(
+                [
+                    {"params": backbone_params, "lr": lr * 0.1, "weight_decay": weight_decay},
+                    {"params": head_params, "lr": lr, "weight_decay": weight_decay},
+                ]
+            )
+        else:
+            opt = optimizer
 
-        hidden_dim = self.llm_hidden_dim
-
-        for attr in ("blank_token_id", "pad_token_id", "bos_token_id", "eos_token_id"):
-            token_id = getattr(self.processor.tokenizer, attr, None)
-            if token_id is not None:
-                ctc_blanc_id = int(token_id)
+        loader = DataLoader(data, batch_size=batch_size, shuffle=True)
 
         self.llm_model.train()
         self.asr_model.train()
         self.sign_video_model.train()
+        self.audio_projector.train()
+        self.sign_projector.train()
+        if self.text_to_pose_model is not None:
+            self.text_to_pose_model.train()
 
-        optimizer.zero_grad()
+        use_autocast = self.device == "cuda"
+
+        for _ in range(epochs):
+            for batch in loader:
+                opt.zero_grad()
+
+                prefix_embeds = batch["prefix_embeds"].to(self.device)
+                target_embeds = batch["target_embeds"].to(self.device)
+                target_ids = batch["target_ids"].to(self.device)
+                label_mask = batch["label_mask"].to(self.device)
+                prefix_mask = (
+                    batch["prefix_mask"].to(self.device)
+                    if batch.get("prefix_mask") is not None
+                    else None
+                )
+
+                with torch.autocast(
+                    device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
+                ):
+                    audio_in = batch.get("audio_input_features")
+                    if audio_in is not None:
+                        audio_in = audio_in.to(self.device)
+                        audio_in_mask = (
+                            batch["audio_attention_mask"].to(self.device)
+                            if batch.get("audio_attention_mask") is not None
+                            else None
+                        )
+                        asr_out = self.asr_model(
+                            input_features=audio_in,
+                            attention_mask=audio_in_mask,
+                        )
+                        audio_pooled = self._pool_mean_time(
+                            asr_out.last_hidden_state, audio_pool_stride
+                        )
+                        audio_embeds = self.audio_projector(audio_pooled)
+                        audio_mask = self._pool_mask_time(
+                            audio_in_mask, audio_pool_stride, audio_embeds.shape[1]
+                        )
+                    else:
+                        audio_embeds = torch.zeros(
+                            (prefix_embeds.shape[0], 0, self.llm_hidden_dim),
+                            dtype=prefix_embeds.dtype,
+                            device=self.device,
+                        )
+                        audio_mask = None
+
+                    vid_in = batch.get("pixel_values_videos")
+                    if vid_in is not None:
+                        vid_in = vid_in.to(self.device)
+                        vid_out = self.sign_video_model(pixel_values=vid_in)
+                        sign_pooled = self._pool_mean_time(
+                            vid_out.last_hidden_state, sign_pool_stride
+                        )
+                        sign_embeds = self.sign_projector(sign_pooled)
+                        sign_mask = torch.ones(
+                            (prefix_embeds.shape[0], sign_embeds.shape[1]),
+                            dtype=label_mask.dtype,
+                            device=self.device,
+                        )
+                    else:
+                        sign_embeds = torch.zeros(
+                            (prefix_embeds.shape[0], 0, self.llm_hidden_dim),
+                            dtype=prefix_embeds.dtype,
+                            device=self.device,
+                        )
+                        sign_mask = None
+
+                    input_embeds, attn_mask, labels = self._multimodal_sequence(
+                        prefix_embeds=prefix_embeds,
+                        audio_embeds=audio_embeds,
+                        sign_embeds=sign_embeds,
+                        target_embeds=target_embeds,
+                        target_ids=target_ids,
+                        label_mask=label_mask,
+                        prefix_mask=prefix_mask,
+                        audio_mask=audio_mask,
+                        sign_mask=sign_mask,
+                        ignore_idx=ignore_idx,
+                    )
+
+                    llm_outputs = self.llm_model(
+                        inputs_embeds=input_embeds,
+                        attention_mask=attn_mask,
+                        labels=labels,
+                    )
+                    loss = llm_outputs.loss
+
+                    target_pose = batch.get("target_pose")
+                    pose_input = batch.get("pose_input")
+                    if self.text_to_pose_model is not None and target_pose is not None and pose_input is not None:
+                        pose_input_dev = pose_input.to(self.device)
+                        target_pose_dev = target_pose.to(self.device)
+                        pred_pose = self.text_to_pose_model(pose_input_dev)
+                        pose_loss = nn.functional.mse_loss(pred_pose, target_pose_dev)
+                        vel_loss = nn.functional.mse_loss(
+                            pred_pose[:, 1:, :] - pred_pose[:, :-1, :],
+                            target_pose_dev[:, 1:, :] - target_pose_dev[:, :-1, :],
+                        )
+                        loss = loss + pose_loss + vel_loss_weight * vel_loss
+
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
+                opt.step()
