@@ -10,6 +10,7 @@ from datasets import (
     get_dataset_config_names,
     load_dataset,
 )
+from sign_lang_data import build_sign_language_pool
 from waxal_codes import WAXAL_LANG_CODE
 
 from data.fleurs import high_resource_data
@@ -97,7 +98,7 @@ def load_waxal_lang(
             return None
 
 
-def get_data(streaming: bool = True) -> IterableDataset:
+def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
     if not streaming:
         raise ValueError(
             "This pipeline is configured for streaming=True to avoid materializing "
@@ -167,6 +168,47 @@ def get_data(streaming: bool = True) -> IterableDataset:
     combined_waxal = concatenate_datasets(waxal_subsets)
 
     ds_participant = load_dataset("lookitsluc1/participant_data",split="train")
-    return concatenate_datasets(
-        [combined_fleurs, either_low_med, combined_waxal, sign_ds,ds_participant]
-    )
+
+    ds_flores = load_dataset("openlanguagedata/flores_plus", "default", split="train")
+
+    all_configs = get_dataset_config_names("google/smol")
+    print(f"Found {len(all_configs)} subsets.")
+
+    all_datasets = []
+    for config in all_configs:
+        print(f"Loading {config}...")
+        all_datasets.append(load_dataset("google/smol", name=config))
+    ds_smol = concatenate_datasets(all_datasets)
+
+    configs = get_dataset_config_names("Helsinki-NLP/opus-100")
+
+    normalized_splits = []
+    for cfg in configs:
+        # Some configs in opus-100 only have test/validation splits (e.g., zero-shot pairs like fr-nl)
+        try:
+            ds = load_dataset("Helsinki-NLP/opus-100", cfg, split="train")
+        except ValueError:
+            continue
+
+        src, tgt = cfg.split("-")
+        ds = ds.map(
+            lambda row: {
+                "src_lang": src,
+                "tgt_lang": tgt,
+                "src_text": row["translation"][src],
+                "tgt_text": row["translation"][tgt],
+            },
+            remove_columns=["translation"],
+            num_proc=4,
+        )
+        normalized_splits.append(ds)
+
+    combined_dataset_Helsinki_NLP = concatenate_datasets(normalized_splits)
+
+
+    data = {
+        "asr": concatenate_datasets([combined_fleurs, either_low_med, combined_waxal, ds_participant, ds_flores]),
+        "sign language": concatenate_datasets([sign_ds, build_sign_language_pool()]),
+        "parallel": concatenate_datasets([ds_smol, combined_dataset_Helsinki_NLP])
+    }
+    return data
