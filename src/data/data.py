@@ -165,6 +165,8 @@ def get_data(streaming: bool = True) -> IterableDataset:
 
     combined_fleurs = concatenate_datasets(fleurs_list)
     combined_waxal = concatenate_datasets(waxal_subsets)
+
+    ds_participant = load_dataset("lookitsluc1/participant_data",split="train")
     return concatenate_datasets(
-        [combined_fleurs, either_low_med, combined_waxal, sign_ds]
+        [combined_fleurs, either_low_med, combined_waxal, sign_ds,ds_participant]
     )
