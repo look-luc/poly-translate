@@ -1,5 +1,5 @@
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from datasets import (
     Audio,
@@ -15,50 +15,66 @@ from waxal_codes import WAXAL_LANG_CODE
 
 from data.fleurs import high_resource_data
 
-# 1. Enable fast downloads for large files
+# Enable fast downloads for large files
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
 REPO_ID = "SignerX/SignVerse-2M"
 DOWNLOAD_DIR = "./SignVerse-2M"
 HF_TOKEN = None
 
-UNIFIED_FEATURES = Features(
+NORMALIZED_FEATURES = Features(
     {
+        "split_type": Value("string"),
         "source": Value("string"),
         "language": Value("string"),
+        "prompt_text": Value("string"),
         "text": Value("string"),
+        "media_ref": Value("string"),
     }
 )
 
 
-def _to_unified_iterable(
+def _clean_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, dict):
+        return str(val.get("path") or val.get("bytes") or "").strip()
+    return str(val).strip()
+
+def _normalize_to_split_schema(
     ds: IterableDataset,
+    split_type: str,
     source_name: str,
     language_fn,
     text_fn,
+    prompt_text_fn=None,
+    media_ref_fn=None,
 ) -> IterableDataset:
-    """Project a streaming dataset into UNIFIED_FEATURES while dropping invalid rows."""
-    cols_to_remove = [c for c in ds.column_names if c not in UNIFIED_FEATURES]
-    return (
-        ds.map(
-            lambda ex: {
-                "source": source_name,
-                "language": str(language_fn(ex) or ""),
-                "text": str(text_fn(ex) or ""),
-            },
-            remove_columns=cols_to_remove,
-            features=UNIFIED_FEATURES,
-        )
-        .filter(lambda ex: len(ex["text"].strip()) > 0)
-    )
+    """Normalize a streaming dataset into NORMALIZED_FEATURES without decoding heavy media."""
+    cols_to_remove = [c for c in ds.column_names if c not in NORMALIZED_FEATURES]
 
+    def _map_row(ex: dict[str, Any]) -> dict[str, str]:
+        return {
+            "split_type": split_type,
+            "source": source_name,
+            "language": _clean_str(language_fn(ex)),
+            "prompt_text": _clean_str(prompt_text_fn(ex)) if prompt_text_fn is not None else "",
+            "text": _clean_str(text_fn(ex)),
+            "media_ref": _clean_str(media_ref_fn(ex)) if media_ref_fn is not None else "",
+        }
+
+    return ds.map(
+        _map_row,
+        remove_columns=cols_to_remove,
+        features=NORMALIZED_FEATURES,
+    ).filter(lambda ex: len(ex["text"]) > 0)
 
 def load_waxal_lang(
     waxal_lang: str,
     waxal_code: str,
     streaming: bool = True,
 ) -> Optional[IterableDataset]:
-    """Load a single Waxal ASR language subset normalized to UNIFIED_FEATURES."""
+    """Load a single Waxal ASR language subset normalized to NORMALIZED_FEATURES."""
     config_name = f"{waxal_code}_asr"
     try:
         ds = load_dataset(
@@ -69,11 +85,13 @@ def load_waxal_lang(
         )
         if "audio" in ds.features:
             ds = ds.cast_column("audio", Audio(decode=False))
-        return _to_unified_iterable(
+        return _normalize_to_split_schema(
             ds,
+            split_type="asr",
             source_name="waxal_asr",
             language_fn=lambda ex: ex.get("language") or waxal_code,
             text_fn=lambda ex: ex.get("transcription"),
+            media_ref_fn=lambda ex: ex.get("audio"),
         )
     except Exception as primary_exc:
         parquet_glob = f"hf://datasets/google/WaxalNLP/data/ASR/{waxal_code}/*.parquet"
@@ -84,11 +102,13 @@ def load_waxal_lang(
                 split="train",
                 streaming=streaming,
             )
-            return _to_unified_iterable(
+            return _normalize_to_split_schema(
                 ds_pq,
+                split_type="asr",
                 source_name="waxal_asr_parquet",
                 language_fn=lambda ex: ex.get("language") or waxal_code,
                 text_fn=lambda ex: ex.get("transcription"),
+                media_ref_fn=lambda ex: ex.get("audio"),
             )
         except Exception as pq_exc:
             print(
@@ -97,14 +117,7 @@ def load_waxal_lang(
             )
             return None
 
-
-def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
-    if not streaming:
-        raise ValueError(
-            "This pipeline is configured for streaming=True to avoid materializing "
-            "multi-hundred-GB / TB corpora in memory."
-        )
-
+def _build_asr_stream() -> IterableDataset:
     print("Grabbing FLEURS data...")
     all_langs = [c for c in get_dataset_config_names("google/fleurs") if c != "all"]
     low_med_langs = [lang for lang in all_langs if lang not in high_resource_data]
@@ -115,11 +128,13 @@ def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
         if "audio" in ds_f.features:
             ds_f = ds_f.cast_column("audio", Audio(decode=False))
         fleurs_list.append(
-            _to_unified_iterable(
+            _normalize_to_split_schema(
                 ds_f,
+                split_type="asr",
                 source_name="fleurs",
                 language_fn=lambda ex, l=lang: ex.get("language") or l,
                 text_fn=lambda ex: ex.get("transcription") or ex.get("raw_transcription"),
+                media_ref_fn=lambda ex: ex.get("audio"),
             )
         )
 
@@ -127,17 +142,21 @@ def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
     hypa_ds = load_dataset("hypaai/Hypa-Speech-10k", split="train", streaming=True)
     high_resource = {"english", "french", "spanish", "arabic"}
     either_low_med_raw = hypa_ds.filter(
-        lambda x: str(x.get("src_lang", "")).lower() not in high_resource
-        or str(x.get("tgt_lang", "")).lower() not in high_resource
+        lambda x: _clean_str(x.get("src_lang")).lower() not in high_resource
+        or _clean_str(x.get("tgt_lang")).lower() not in high_resource
     )
-    either_low_med = _to_unified_iterable(
+    either_low_med = _normalize_to_split_schema(
         either_low_med_raw,
+        split_type="asr",
         source_name="hypa_speech_10k",
         language_fn=lambda ex: f"{ex.get('src_lang', '')}->{ex.get('tgt_lang', '')}",
-        text_fn=lambda ex: ex.get("text")
-        or ex.get("transcription")
-        or ex.get("tgt_text")
-        or ex.get("src_text"),
+        text_fn=lambda ex: (
+            ex.get("text")
+            or ex.get("transcription")
+            or ex.get("tgt_text")
+            or ex.get("src_text")
+        ),
+        media_ref_fn=lambda ex: ex.get("audio"),
     )
 
     print("Grabbing Google Waxal data...")
@@ -151,64 +170,164 @@ def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
     if not waxal_subsets:
         raise RuntimeError("No Google Waxal ASR subsets could be loaded.")
 
+    ds_participant = load_dataset(
+        "lookitsluc1/participant_data", split="train", streaming=True
+    )
+    if not isinstance(ds_participant, IterableDataset):
+        ds_participant = ds_participant.to_iterable_dataset()
+    participant_norm = _normalize_to_split_schema(
+        ds_participant,
+        split_type="asr",
+        source_name="lookitsluc1/participant_data",
+        language_fn=lambda ex: ex.get("language") or ex.get("lang") or "",
+        text_fn=lambda ex: ex.get("text") or ex.get("transcription") or "",
+        media_ref_fn=lambda ex: ex.get("audio") or ex.get("path") or "",
+    )
+
+    ds_flores = load_dataset(
+        "openlanguagedata/flores_plus", "default", split="train", streaming=True
+    )
+    if not isinstance(ds_flores, IterableDataset):
+        ds_flores = ds_flores.to_iterable_dataset()
+    flores_norm = _normalize_to_split_schema(
+        ds_flores,
+        split_type="asr",
+        source_name="openlanguagedata/flores_plus",
+        language_fn=lambda ex: ex.get("iso_639_3") or ex.get("language") or "",
+        text_fn=lambda ex: ex.get("text") or "",
+    )
+
+    return concatenate_datasets(
+        fleurs_list
+        + [either_low_med]
+        + waxal_subsets
+        + [participant_norm, flores_norm]
+    )
+
+def _build_sign_stream() -> IterableDataset:
     print("Grabbing SignVerse-2M data...")
     sign_raw = load_dataset(
         REPO_ID,
         split="train",
         streaming=True,
     )
-    sign_ds = _to_unified_iterable(
+    sign_ds = _normalize_to_split_schema(
         sign_raw,
-        source_name="signverse_2m",
+        split_type="sign language",
+        source_name=REPO_ID,
         language_fn=lambda ex: ex.get("language") or ex.get("lang") or "",
         text_fn=lambda ex: ex.get("text") or ex.get("caption") or ex.get("subtitle"),
+        media_ref_fn=lambda ex: ex.get("video") or ex.get("path") or ex.get("file") or "",
     )
 
-    combined_fleurs = concatenate_datasets(fleurs_list)
-    combined_waxal = concatenate_datasets(waxal_subsets)
+    pool_raw = build_sign_language_pool(streaming=True)
+    pool_ds = _normalize_to_split_schema(
+        pool_raw,
+        split_type="sign language",
+        source_name="sign_pool",
+        language_fn=lambda ex: (
+            ex.get("sign_language")
+            or ex.get("language")
+            or ex.get("caption_language")
+            or ""
+        ),
+        text_fn=lambda ex: ex.get("text") or "",
+        media_ref_fn=lambda ex: ex.get("media_ref") or "",
+    )
 
-    ds_participant = load_dataset("lookitsluc1/participant_data",split="train")
+    return concatenate_datasets([sign_ds, pool_ds])
 
-    ds_flores = load_dataset("openlanguagedata/flores_plus", "default", split="train")
+def _extract_parallel_pair(row: dict[str, Any], cfg_fallback: str = "") -> tuple[str, str, str, str]:
+    src_lang = _clean_str(row.get("src_lang"))
+    tgt_lang = _clean_str(row.get("tgt_lang"))
+    src_text = _clean_str(row.get("src_text"))
+    tgt_text = _clean_str(row.get("tgt_text"))
 
-    all_configs = get_dataset_config_names("google/smol")
-    print(f"Found {len(all_configs)} subsets.")
+    if (not src_text or not tgt_text) and isinstance(row.get("translation"), dict):
+        trans = row["translation"]
+        langs = list(trans.keys())
+        if len(langs) >= 2:
+            src_lang = src_lang or langs[0]
+            tgt_lang = tgt_lang or langs[1]
+            src_text = src_text or _clean_str(trans.get(langs[0]))
+            tgt_text = tgt_text or _clean_str(trans.get(langs[1]))
 
-    all_datasets = []
-    for config in all_configs:
-        print(f"Loading {config}...")
-        all_datasets.append(load_dataset("google/smol", name=config))
-    ds_smol = concatenate_datasets(all_datasets)
+    if (not src_lang or not tgt_lang) and "-" in cfg_fallback:
+        parts = cfg_fallback.split("-", 1)
+        src_lang = src_lang or parts[0]
+        tgt_lang = tgt_lang or parts[1]
 
-    configs = get_dataset_config_names("Helsinki-NLP/opus-100")
+    return src_lang, tgt_lang, src_text, tgt_text
 
-    normalized_splits = []
-    for cfg in configs:
-        # Some configs in opus-100 only have test/validation splits (e.g., zero-shot pairs like fr-nl)
+
+def _build_parallel_stream() -> IterableDataset:
+    smol_configs = get_dataset_config_names("google/smol")
+    print(f"Found {len(smol_configs)} google/smol subsets.")
+
+    smol_streams: list[IterableDataset] = []
+    for config in smol_configs:
+        print(f"Loading smol config {config}...")
         try:
-            ds = load_dataset("Helsinki-NLP/opus-100", cfg, split="train")
-        except ValueError:
+            ds_s = load_dataset("google/smol", name=config, split="train", streaming=True)
+        except Exception as exc:
+            print(f"Warning: skipping smol config {config} -> {exc}")
             continue
 
-        src, tgt = cfg.split("-")
-        ds = ds.map(
-            lambda row: {
-                "src_lang": src,
-                "tgt_lang": tgt,
-                "src_text": row["translation"][src],
-                "tgt_text": row["translation"][tgt],
-            },
-            remove_columns=["translation"],
-            num_proc=4,
+        if not isinstance(ds_s, IterableDataset):
+            ds_s = ds_s.to_iterable_dataset()
+
+        smol_streams.append(
+            _normalize_to_split_schema(
+                ds_s,
+                split_type="parallel",
+                source_name=f"google/smol:{config}",
+                language_fn=lambda ex, cfg=config: (
+                    f"{_extract_parallel_pair(ex, cfg)[0]}->{_extract_parallel_pair(ex, cfg)[1]}"
+                ),
+                prompt_text_fn=lambda ex, cfg=config: _extract_parallel_pair(ex, cfg)[2],
+                text_fn=lambda ex, cfg=config: _extract_parallel_pair(ex, cfg)[3],
+            ).filter(lambda ex: len(ex["prompt_text"]) > 0 and len(ex["text"]) > 0)
         )
-        normalized_splits.append(ds)
 
-    combined_dataset_Helsinki_NLP = concatenate_datasets(normalized_splits)
+    opus_configs = get_dataset_config_names("Helsinki-NLP/opus-100")
+    opus_streams: list[IterableDataset] = []
+    for cfg in opus_configs:
+        try:
+            ds_o = load_dataset("Helsinki-NLP/opus-100", cfg, split="train", streaming=True)
+        except Exception:
+            continue
 
+        if not isinstance(ds_o, IterableDataset):
+            ds_o = ds_o.to_iterable_dataset()
 
-    data = {
-        "asr": concatenate_datasets([combined_fleurs, either_low_med, combined_waxal, ds_participant, ds_flores]),
-        "sign language": concatenate_datasets([sign_ds, build_sign_language_pool()]),
-        "parallel": concatenate_datasets([ds_smol, combined_dataset_Helsinki_NLP])
+        opus_streams.append(
+            _normalize_to_split_schema(
+                ds_o,
+                split_type="parallel",
+                source_name=f"opus-100:{cfg}",
+                language_fn=lambda ex, c=cfg: (
+                    f"{_extract_parallel_pair(ex, c)[0]}->{_extract_parallel_pair(ex, c)[1]}"
+                ),
+                prompt_text_fn=lambda ex, c=cfg: _extract_parallel_pair(ex, c)[2],
+                text_fn=lambda ex, c=cfg: _extract_parallel_pair(ex, c)[3],
+            ).filter(lambda ex: len(ex["prompt_text"]) > 0 and len(ex["text"]) > 0)
+        )
+
+    all_parallel = smol_streams + opus_streams
+    if not all_parallel:
+        raise RuntimeError("No parallel datasets could be loaded.")
+
+    return concatenate_datasets(all_parallel)
+
+def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
+    if not streaming:
+        raise ValueError(
+            "This pipeline is configured for streaming=True to avoid materializing "
+            "multi-hundred-GB / TB corpora in memory."
+        )
+
+    return {
+        "asr": _build_asr_stream(),
+        "sign language": _build_sign_stream(),
+        "parallel": _build_parallel_stream(),
     }
-    return data
