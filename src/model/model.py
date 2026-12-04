@@ -3,6 +3,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from pandas import DataFrame, Series
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 from transformers import (
@@ -381,3 +382,96 @@ class System:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
                 opt.step()
+
+    @staticmethod
+    def assert_matches_route(batch, expected_route):
+        if isinstance(batch,DataFrame) or isinstance(batch,Series):
+            batch_routes = batch["split type"].unique()
+        elif isinstance(batch, list) and all(isinstance(item, dict) for item in batch):
+            batch_routes = list(
+                dict.fromkeys(
+                    row["split type"] for row in batch if "split type" in row
+                )
+            )
+        elif isinstance(batch, dict) and all(isinstance(v, list) for v in batch.values()):
+            batch_routes = list(dict.fromkeys(batch["split type"]))
+        else:
+            raise ValueError(f"batch of {type(batch)} type")
+
+        if len(batch_routes) != 1 or batch_routes[0] != expected_route:
+            raise ValueError(f"Route mismatch: expected {expected_route}, got {str(batch_routes)}")
+
+        if expected_route.lower() == "asr":
+            if batch.get("audio_input_features") is None:
+                raise ValueError("ASR route requires audio_input_features")
+        elif expected_route.lower() == "sign language":
+            if batch.get("pixel_values_videos") is None and batch.get("pose_input") is None:
+                raise ValueError("Sign route requires pixel_values_videos or pose_input")
+            elif batch.get("prefix_ids") is None or batch.get("target_ids") is None:
+                raise ValueError("Parallel route requires prefix_ids and target_ids")
+        elif expected_route.lower() == "parallel":
+            if batch.get("prefix_ids") is None or batch.get("target_ids") is None:
+                raise ValueError("Parallel route requires prefix_ids and target_ids")
+        else:
+            raise ValueError(f"Unknown route: {expected_route}")
+
+    def encode_asr_model(
+        self,
+        batch,
+        audio_pool_stride
+    ):
+        audio_in = batch["audio_input_features"].to(self.device)
+        audio_mask_in = batch["audio_attention_mask"].to(self.device) if batch.get("audio_attention_mask") is not None else None
+
+        asr_out = self.asr_model(input_features=audio_in, attention_mask=audio_mask_in)
+
+        audio_pooled = self._pool_mean_time(asr_out.last_hidden_state, audio_pool_stride)
+
+        audio_embeds = self.audio_projector(audio_pooled)
+        audio_mask = self._pool_mean_time(
+            audio_mask_in,
+            audio_pool_stride
+        )
+        return audio_embeds, audio_mask
+
+    def encode_for_sign_model(
+        self,
+        batch,
+        batch_size,
+        sign_pool_stride
+    ):
+        vid_in = batch["pixel_values_videos"].to(self.device)
+        vid_out = self.sign_video_model(pixel_values=vid_in)
+
+        sign_pooled = self._pool_mean_time(vid_out.last_hidden_state, sign_pool_stride)
+        sign_embeds = self.sign_projector(sign_pooled)
+
+        sign_mask = torch.ones((batch_size, sign_embeds.shape[1]), device=self.device)
+
+        return sign_embeds, sign_mask
+
+    def route_dataset_batch(
+        self,
+        dataset_key,
+        batch,
+        audio_pool_stride=4,
+        sign_pool_stride=2,
+        vel_weight=0.5
+    ):
+        self.assert_matches_route(batch, dataset_key)
+
+        batch_size = batch["prefix_ids"].size(0)
+        empty_audio = torch.zeros(
+            (batch_size, 0, self.llm_hidden_dim),
+            device=self.device
+        )
+
+        inputs_embeds = torch.zeros(
+            (batch_size, 0, self.llm_hidden_dim),
+            dtype=torch.bfloat16,
+            device=self.device
+        )
+
+        if dataset_key.lower() == "asr":
+            audio_embeds, audio_mask = self.encode_asr_model(batch, audio_pool_stride)
+            sign_embeds, sig_mask = empty_audio, None

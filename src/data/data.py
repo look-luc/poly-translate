@@ -1,4 +1,5 @@
 import os
+import random
 from typing import Any, Optional
 
 from datasets import (
@@ -331,3 +332,45 @@ def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
         "sign language": _build_sign_stream(),
         "parallel": _build_parallel_stream(),
     }
+
+def make_splits(
+    raw_stream:IterableDataset,
+    eval_ratio_size:float=0.2,
+    shuffle_buffer:int=10000,
+    seed:int=42
+):
+    shuffled = raw_stream.shuffle(
+        buffer_size=shuffle_buffer,
+        seed=seed
+    )
+
+    eval_threshold = int(eval_ratio_size * 100)
+
+    eval_stream = shuffled.filter(
+        lambda example, idx: (idx % 100) < eval_threshold,
+        with_indices=True
+    )
+    train_stream = shuffled.filter(
+        lambda example, idx: (idx % 100) >= eval_threshold,
+        with_indices=True
+    )
+    return eval_stream, train_stream
+
+def build_all_splits(
+    data:dict[str, IterableDataset],
+    eval_ratio_size:float=0.2,
+    seed:int=42
+):
+    train_split, eval_split = {}, {}
+
+    for name, raw_stream in data.items():
+        eval_ds, train_ds = make_splits(
+            raw_stream=raw_stream,
+            eval_ratio_size=eval_ratio_size,
+            seed=seed,
+        )
+
+        train_split[name]=train_ds
+        eval_split[name]=eval_ds
+
+    return train_split, eval_split
