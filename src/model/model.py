@@ -454,24 +454,190 @@ class System:
         self,
         dataset_key,
         batch,
+        batch_size=None,
         audio_pool_stride=4,
         sign_pool_stride=2,
-        vel_weight=0.5
+        vel_weight=0.5,
+        ignore_idx=-100,
     ):
         self.assert_matches_route(batch, dataset_key)
 
-        batch_size = batch["prefix_ids"].size(0)
+        embed_layer = self.llm_model.get_input_embeddings()
+        embed_device = embed_layer.weight.device
+
+        prefix_ids = batch["prefix_ids"].to(embed_device)
+        target_ids = batch["target_ids"].to(embed_device)
+
+        with torch.no_grad():
+            prefix_embeds = (
+                batch["prefix_embeds"].to(self.device)
+                if batch.get("prefix_embeds") is not None
+                else embed_layer(prefix_ids).to(self.device)
+            )
+            target_embeds = (
+                batch["target_embeds"].to(self.device)
+                if batch.get("target_embeds") is not None
+                else embed_layer(target_ids).to(self.device)
+            )
+
+        prefix_mask = (
+            batch["prefix_mask"].to(self.device)
+            if batch.get("prefix_mask") is not None
+            else None
+        )
+        label_mask = batch["label_mask"].to(self.device)
+        target_ids_dev = target_ids.to(self.device)
+        actual_batch_size = prefix_ids.shape[0] if batch_size is None else prefix_ids.shape[0]
+
         empty_audio = torch.zeros(
-            (batch_size, 0, self.llm_hidden_dim),
-            device=self.device
+            (actual_batch_size, 0, self.llm_hidden_dim),
+            dtype=prefix_embeds.dtype,
+            device=self.device,
+        )
+        empty_sign = torch.zeros(
+            (actual_batch_size, 0, self.llm_hidden_dim),
+            dtype=prefix_embeds.dtype,
+            device=self.device,
         )
 
-        inputs_embeds = torch.zeros(
-            (batch_size, 0, self.llm_hidden_dim),
-            dtype=torch.bfloat16,
-            device=self.device
-        )
-
-        if dataset_key.lower() == "asr":
+        route_lower = dataset_key.lower()
+        if route_lower == "asr":
             audio_embeds, audio_mask = self.encode_asr_model(batch, audio_pool_stride)
-            sign_embeds, sig_mask = empty_audio, None
+            sign_embeds, sign_mask = empty_sign, None
+        elif route_lower == "sign language":
+            audio_embeds, audio_mask = empty_audio, None
+            if batch.get("pixel_values_videos") is not None:
+                sign_embeds, sign_mask = self.encode_for_sign_model(
+                    batch, batch_size, sign_pool_stride
+                )
+            else:
+                sign_embeds, sign_mask = empty_sign, None
+        elif route_lower == "parallel":
+            audio_embeds, audio_mask = empty_audio, None
+            sign_embeds, sign_mask = empty_sign, None
+        else:
+            raise ValueError(f"Unknown dataset_key: {dataset_key}")
+
+        input_embeds, attn_mask, labels = self._multimodal_sequence(
+            prefix_embeds=prefix_embeds,
+            audio_embeds=audio_embeds,
+            sign_embeds=sign_embeds,
+            target_embeds=target_embeds,
+            target_ids=target_ids_dev,
+            label_mask=label_mask,
+            prefix_mask=prefix_mask,
+            audio_mask=audio_mask,
+            sign_mask=sign_mask,
+            ignore_idx=ignore_idx,
+        )
+
+        llm_out = self.llm_model(
+            inputs_embeds=input_embeds,
+            attention_mask=attn_mask,
+            labels=labels,
+        )
+        total_loss = llm_out.loss
+
+        target_pose = batch.get("target_pose")
+        pose_input = batch.get("pose_input")
+        if (
+            route_lower == "sign language"
+            and self.text_to_pose_model is not None
+            and target_pose is not None
+            and pose_input is not None
+        ):
+            pose_in = pose_input.to(self.device)
+            pose_tgt = target_pose.to(self.device)
+            pred_pose = self.text_to_pose_model(pose_in)
+            pose_loss = nn.functional.mse_loss(pred_pose, pose_tgt)
+            vel_loss = nn.functional.mse_loss(
+                pred_pose[:, 1:, :] - pred_pose[:, :-1, :],
+                pose_tgt[:, 1:, :] - pose_tgt[:, :-1, :],
+            )
+            total_loss = total_loss + pose_loss + vel_weight * vel_loss
+
+        return total_loss, llm_out, labels
+
+    def set_training_mode(self, is_train: bool) -> None:
+        self.llm_model.train(is_train)
+        self.asr_model.train(is_train)
+        self.sign_video_model.train(is_train)
+        self.audio_projector.train(is_train)
+        self.sign_projector.train(is_train)
+        if self.text_to_pose_model is not None:
+            self.text_to_pose_model.train(is_train)
+
+    def evaluate_split(
+        self,
+        eval_loader: DataLoader,
+        split_name: str,
+        max_batches: int | None = None,
+        ignore_idx: int = -100,
+    ) -> dict[str, Any]:
+        total_loss = 0.0
+        total_nll = 0.0
+        total_valid_tokens = 0
+        batch_count = 0
+        use_autocast = self.device == "cuda"
+
+        with torch.no_grad():
+            with torch.autocast(
+                device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
+            ):
+                for batch in eval_loader:
+                    if max_batches is not None and batch_count >= max_batches:
+                        break
+
+                    loss, outputs, labels = self.route_dataset_batch(
+                        dataset_key=split_name,
+                        batch=batch,
+                        ignore_idx=ignore_idx,
+                    )
+
+                    valid_tokens = int((labels != ignore_idx).sum().item())
+                    safe_tokens = max(valid_tokens, 1)
+
+                    total_loss += float(loss.item())
+                    total_nll += float(outputs.loss.item()) * safe_tokens
+                    total_valid_tokens += safe_tokens
+                    batch_count += 1
+
+        avg_batch_loss = total_loss / max(batch_count, 1)
+        avg_token_nll = total_nll / max(total_valid_tokens, 1)
+        perplexity = float(torch.exp(torch.tensor(min(avg_token_nll, 20.0))).item())
+
+        return {
+            "split": split_name,
+            "batches": batch_count,
+            "avg_loss": avg_batch_loss,
+            "token_nll": avg_token_nll,
+            "perplexity": perplexity,
+        }
+
+    def run_eval(
+        self,
+        eval_loaders: dict[str, DataLoader],
+        max_batches_per_split: int | None = 200,
+        save_path: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        prev_training = self.llm_model.training
+        self.set_training_mode(False)
+
+        metrics_by_split: dict[str, dict[str, Any]] = {}
+        try:
+            for split_name, eval_loader in eval_loaders.items():
+                metrics_by_split[split_name] = self.evaluate_split(
+                    eval_loader=eval_loader,
+                    split_name=split_name,
+                    max_batches=max_batches_per_split,
+                )
+        finally:
+            if prev_training:
+                self.set_training_mode(True)
+
+        if save_path is not None:
+            import json
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(metrics_by_split, f, indent=2)
+
+        return metrics_by_split
