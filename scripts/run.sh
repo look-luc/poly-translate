@@ -1,15 +1,14 @@
 #!/bin/bash
-#SBATCH --partition=aa100
-#SBATCH --qos=long
-#SBATCH --gres=gpu:a100_80gb:1
-#SBATCH --nodes=1
+#SBATCH --gres=gpu:h100_3g.40gb
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=80640M
-#SBATCH --time=48:00:00
-#SBATCH --output=/projects/%u/poly-translaate/logs/%j.log
-#SBATCH --job-name=topic-space
-#SBATCH --account=ucb-general
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=8000M
+#SBATCH --time=3-00:00:00
+#SBATCH --output=/projects/%u/poly-translate/logs/%j.log
+#SBATCH --job-name=multimodal-multiling-translate-train
+#SBATCH --partition=blanca-blast-lecs
+#SBATCH --account=blanca-blast-lecs
+#SBATCH --qos=blanca-blast-lecs
 #SBATCH --mail-type=END,FAIL
 
 SLURM_TMPDIR="${SLURM_SCRATCH:-/tmp/$USER/scratch}"
@@ -24,4 +23,4 @@ cd ..
 module load uv
 module load python
 uv sync
-uv run run.py "$1"
+uv run run.py "$1" "$1"

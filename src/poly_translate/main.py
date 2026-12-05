@@ -1,7 +1,10 @@
-import torch
-from data_2 import get_data
-from torch.nn.utils.rnn import pad_sequence
+import os
 
+import torch
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader
+
+from src.data.data import build_all_splits, get_data
 from src.model.model import System
 
 
@@ -57,11 +60,37 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
 
     return collate_fn
 
-def main(train:bool=True):
-    if train:
-        system = System()
-        stream_ds = get_data(streaming=True).shuffle(buffer_size=10_000, seed=42)
-        collate_fn = make_collate_fn(system)
+def main(train:bool, eval_after:bool) -> None:
+    raw_data = get_data(streaming=True)
+    train_splits, eval_splits = build_all_splits(raw_data, eval_ratio_size=0.2, seed=42)
 
-        loader = DataLoader(stream_ds, batch_size=8, collate_fn=collate_fn)
-        system.train(loader)
+    system = System()
+    collate_fn = make_collate_fn(system)
+
+    batch_size = 32
+    train_loaders = {
+        split_name: DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+        for split_name, ds in train_splits.items()
+    }
+    eval_loaders = {
+        split_name: DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+        for split_name, ds in eval_splits.items()
+    }
+
+    output_dir = os.environ.get("PERSISTENT_OUTPUT_DIR", os.environ.get("LOCAL_OUTPUT_DIR", "./outputs"))
+    os.makedirs(output_dir, exist_ok=True)
+
+    if train:
+        system.train(
+            data=train_loaders,
+            eval_loaders=None,
+            eval_every_epoch=False,
+        )
+
+    if eval_after:
+        metrics = system.run_eval(
+            eval_loaders=eval_loaders,
+            max_batches_per_split=200,
+            save_path=os.path.join(output_dir, "final_eval_metrics.json"),
+        )
+        print("Eval metrics:", metrics)

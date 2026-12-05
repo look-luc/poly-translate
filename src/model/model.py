@@ -236,7 +236,7 @@ class System:
 
     def train(
         self,
-        data,
+        data: DataLoader | dict[str, DataLoader],
         batch_size: int = 32,
         optimizer: Optimizer | None = None,
         lr: float = 1e-3,
@@ -249,7 +249,11 @@ class System:
         grad_clip_norm: float = 1.0,
         epochs: int = 1,
         ignore_idx: int = -100,
-    ) -> None:
+        eval_loaders: dict[str, DataLoader] | None = None,
+        eval_max_batches: int | None = 200,
+        eval_save_path: str | None = None,
+        eval_every_epoch: bool = False,
+    ) -> list[float]:
         backbone_params, head_params = self._collect_end_to_end_params(
             unfreeze_top_asr=unfreeze_top_asr,
             unfreeze_top_sign=unfreeze_top_sign,
@@ -266,122 +270,131 @@ class System:
         else:
             opt = optimizer
 
-        loader = DataLoader(data, batch_size=batch_size, shuffle=True)
-
-        self.llm_model.train()
-        self.asr_model.train()
-        self.sign_video_model.train()
-        self.audio_projector.train()
-        self.sign_projector.train()
-        if self.text_to_pose_model is not None:
-            self.text_to_pose_model.train()
+        if isinstance(data, dict):
+            split_loaders = data
+        elif isinstance(data, DataLoader):
+            split_loaders = {"default": data}
+        else:
+            raise ValueError(f"Unsupported training data type: {type(data)}")
 
         use_autocast = self.device == "cuda"
+        step_losses: list[float] = []
 
-        loss = []
         for epoch in range(epochs):
-            for batch in loader:
-                opt.zero_grad()
+            self.set_training_mode(True)
 
-                prefix_embeds = batch["prefix_embeds"].to(self.device)
-                target_embeds = batch["target_embeds"].to(self.device)
-                target_ids = batch["target_ids"].to(self.device)
-                label_mask = batch["label_mask"].to(self.device)
-                prefix_mask = (
-                    batch["prefix_mask"].to(self.device)
-                    if batch.get("prefix_mask") is not None
+            for split_name, loader in split_loaders.items():
+                for batch in loader:
+                    opt.zero_grad()
+
+                    with torch.autocast(
+                        device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
+                    ):
+                        if split_name == "default":
+                            # Fallback if a single unlabelled DataLoader was passed directly
+                            prefix_ids = batch["prefix_ids"].to(self.device)
+                            target_ids = batch["target_ids"].to(self.device)
+                            label_mask = batch["label_mask"].to(self.device)
+                            prefix_mask = (
+                                batch["prefix_mask"].to(self.device)
+                                if batch.get("prefix_mask") is not None
+                                else None
+                            )
+                            embed_layer = self.llm_model.get_input_embeddings()
+                            with torch.no_grad():
+                                prefix_embeds = (
+                                    batch["prefix_embeds"].to(self.device)
+                                    if batch.get("prefix_embeds") is not None
+                                    else embed_layer(prefix_ids.to(embed_layer.weight.device)).to(self.device)
+                                )
+                                target_embeds = (
+                                    batch["target_embeds"].to(self.device)
+                                    if batch.get("target_embeds") is not None
+                                    else embed_layer(target_ids.to(embed_layer.weight.device)).to(self.device)
+                                )
+
+                            audio_in = batch.get("audio_input_features")
+                            if audio_in is not None:
+                                audio_embeds, audio_mask = self.encode_asr_model(
+                                    batch, audio_pool_stride
+                                )
+                            else:
+                                audio_embeds = torch.zeros(
+                                    (prefix_embeds.shape[0], 0, self.llm_hidden_dim),
+                                    dtype=prefix_embeds.dtype,
+                                    device=self.device,
+                                )
+                                audio_mask = None
+
+                            vid_in = batch.get("pixel_values_videos")
+                            if vid_in is not None:
+                                sign_embeds, sign_mask = self.encode_for_sign_model(
+                                    batch, prefix_embeds.shape[0], sign_pool_stride
+                                )
+                            else:
+                                sign_embeds = torch.zeros(
+                                    (prefix_embeds.shape[0], 0, self.llm_hidden_dim),
+                                    dtype=prefix_embeds.dtype,
+                                    device=self.device,
+                                )
+                                sign_mask = None
+
+                            input_embeds, attn_mask, labels = self._multimodal_sequence(
+                                prefix_embeds=prefix_embeds,
+                                audio_embeds=audio_embeds,
+                                sign_embeds=sign_embeds,
+                                target_embeds=target_embeds,
+                                target_ids=target_ids,
+                                label_mask=label_mask,
+                                prefix_mask=prefix_mask,
+                                audio_mask=audio_mask,
+                                sign_mask=sign_mask,
+                                ignore_idx=ignore_idx,
+                            )
+                            llm_outputs = self.llm_model(
+                                inputs_embeds=input_embeds,
+                                attention_mask=attn_mask,
+                                labels=labels,
+                            )
+                            loss = llm_outputs.loss
+                        else:
+                            loss, _, _ = self.route_dataset_batch(
+                                dataset_key=split_name,
+                                batch=batch,
+                                batch_size=batch_size,
+                                audio_pool_stride=audio_pool_stride,
+                                sign_pool_stride=sign_pool_stride,
+                                vel_weight=vel_loss_weight,
+                                ignore_idx=ignore_idx,
+                            )
+
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
+                    opt.step()
+
+                    loss_val = float(loss.item())
+                    step_losses.append(loss_val)
+
+            if eval_loaders is not None and eval_every_epoch:
+                epoch_path = (
+                    f"{eval_save_path}.epoch_{epoch + 1}.json"
+                    if eval_save_path is not None
                     else None
                 )
+                self.run_eval(
+                    eval_loaders=eval_loaders,
+                    max_batches_per_split=eval_max_batches,
+                    save_path=epoch_path,
+                )
 
-                with torch.autocast(
-                    device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
-                ):
-                    audio_in = batch.get("audio_input_features")
-                    if audio_in is not None:
-                        audio_in = audio_in.to(self.device)
-                        audio_in_mask = (
-                            batch["audio_attention_mask"].to(self.device)
-                            if batch.get("audio_attention_mask") is not None
-                            else None
-                        )
-                        asr_out = self.asr_model(
-                            input_features=audio_in,
-                            attention_mask=audio_in_mask,
-                        )
-                        audio_pooled = self._pool_mean_time(
-                            asr_out.last_hidden_state, audio_pool_stride
-                        )
-                        audio_embeds = self.audio_projector(audio_pooled)
-                        audio_mask = self._pool_mask_time(
-                            audio_in_mask, audio_pool_stride, audio_embeds.shape[1]
-                        )
-                    else:
-                        audio_embeds = torch.zeros(
-                            (prefix_embeds.shape[0], 0, self.llm_hidden_dim),
-                            dtype=prefix_embeds.dtype,
-                            device=self.device,
-                        )
-                        audio_mask = None
+        if eval_loaders is not None and not eval_every_epoch:
+            self.run_eval(
+                eval_loaders=eval_loaders,
+                max_batches_per_split=eval_max_batches,
+                save_path=eval_save_path,
+            )
 
-                    vid_in = batch.get("pixel_values_videos")
-                    if vid_in is not None:
-                        vid_in = vid_in.to(self.device)
-                        vid_out = self.sign_video_model(pixel_values=vid_in)
-                        sign_pooled = self._pool_mean_time(
-                            vid_out.last_hidden_state, sign_pool_stride
-                        )
-                        sign_embeds = self.sign_projector(sign_pooled)
-                        sign_mask = torch.ones(
-                            (prefix_embeds.shape[0], sign_embeds.shape[1]),
-                            dtype=label_mask.dtype,
-                            device=self.device,
-                        )
-                    else:
-                        sign_embeds = torch.zeros(
-                            (prefix_embeds.shape[0], 0, self.llm_hidden_dim),
-                            dtype=prefix_embeds.dtype,
-                            device=self.device,
-                        )
-                        sign_mask = None
-
-                    input_embeds, attn_mask, labels = self._multimodal_sequence(
-                        prefix_embeds=prefix_embeds,
-                        audio_embeds=audio_embeds,
-                        sign_embeds=sign_embeds,
-                        target_embeds=target_embeds,
-                        target_ids=target_ids,
-                        label_mask=label_mask,
-                        prefix_mask=prefix_mask,
-                        audio_mask=audio_mask,
-                        sign_mask=sign_mask,
-                        ignore_idx=ignore_idx,
-                    )
-
-                    llm_outputs = self.llm_model(
-                        inputs_embeds=input_embeds,
-                        attention_mask=attn_mask,
-                        labels=labels,
-                    )
-                    loss = llm_outputs.loss
-
-                    target_pose = batch.get("target_pose")
-                    pose_input = batch.get("pose_input")
-                    if self.text_to_pose_model is not None and target_pose is not None and pose_input is not None:
-                        pose_input_dev = pose_input.to(self.device)
-                        target_pose_dev = target_pose.to(self.device)
-                        pred_pose = self.text_to_pose_model(pose_input_dev)
-                        pose_loss = nn.functional.mse_loss(pred_pose, target_pose_dev)
-                        vel_loss = nn.functional.mse_loss(
-                            pred_pose[:, 1:, :] - pred_pose[:, :-1, :],
-                            target_pose_dev[:, 1:, :] - target_pose_dev[:, :-1, :],
-                        )
-                        loss = loss + pose_loss + vel_loss_weight * vel_loss
-                        print(f"epoch: {epoch+1}; loss: {loss:.2f}")
-                        loss.append(loss)
-
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
-                opt.step()
+        return step_losses
 
     @staticmethod
     def assert_matches_route(batch, expected_route):
@@ -428,9 +441,10 @@ class System:
         audio_pooled = self._pool_mean_time(asr_out.last_hidden_state, audio_pool_stride)
 
         audio_embeds = self.audio_projector(audio_pooled)
-        audio_mask = self._pool_mean_time(
+        audio_mask = self._pool_mask_time(
             audio_mask_in,
-            audio_pool_stride
+            audio_pool_stride,
+            audio_embeds.shape[1],
         )
         return audio_embeds, audio_mask
 
@@ -505,6 +519,8 @@ class System:
             audio_embeds, audio_mask = self.encode_asr_model(batch, audio_pool_stride)
             sign_embeds, sign_mask = empty_sign, None
         elif route_lower == "sign language":
+            if batch.get("pixel_values_videos") is None and batch.get("pose_input") is None:
+                raise ValueError("Sign route requires pixel_values_videos or pose_input")
             audio_embeds, audio_mask = empty_audio, None
             if batch.get("pixel_values_videos") is not None:
                 sign_embeds, sign_mask = self.encode_for_sign_model(
