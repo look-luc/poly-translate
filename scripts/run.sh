@@ -22,7 +22,6 @@ mkdir -p "$HF_HOME"
 
 export LOCAL_OUTPUT_DIR="$SLURM_TMPDIR/outputs"
 
-cd ..
 module load uv
 module load python
 uv sync
