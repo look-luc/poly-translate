@@ -21,7 +21,7 @@ class System:
         self,
         asr_model: str = "facebook/w2v-bert-2.0",
         sign_lang_model: str = "MCG-NJU/videomae-base",
-        llm_backbone_model_name: str = "Qwen/Qwen3.6-27B",
+        llm_backbone_model_name: str = "Qwen/Qwen3.5-9B",
     ) -> None:
         self.device: str = (
             "cuda"
@@ -51,7 +51,8 @@ class System:
         self.sign_video_model = VideoMAEModel.from_pretrained(sign_lang_model).to(self.device)
 
         # 4. Trainable projectors into Qwen3.6-27B's hidden space
-        self.llm_hidden_dim = self.llm_model.config.text_config.hidden_size
+        text_cfg = getattr(self.llm_model.config, "text_config", self.llm_model.config)
+        self.llm_hidden_dim = text_cfg.hidden_size
         self.asr_hidden_dim = self.asr_model.config.hidden_size
         self.vid_hidden_dim = self.sign_video_model.config.hidden_size
 
