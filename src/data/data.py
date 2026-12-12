@@ -11,10 +11,10 @@ from datasets import (
     get_dataset_config_names,
     load_dataset,
 )
-from waxal_codes import WAXAL_LANG_CODE
 
 from src.data.fleurs import high_resource_data
 from src.data.sign_lang_data import build_sign_language_pool
+from src.data.waxal_codes import WAXAL_LANG_CODE
 
 # Enable fast downloads for large files
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
