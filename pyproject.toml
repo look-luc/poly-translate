@@ -8,14 +8,14 @@ authors = [
 ]
 requires-python = ">=3.11,<3.13"
 dependencies = [
-    "dataset>=2.0.0",
+    "dataset>=2.0.0",  # SQLAlchemy wrapper; remove if you only meant `datasets`
     "datasets>=2.14.4",
     "huggingface-hub>=0.36.2",
     "librosa>=0.11.0",
     "soundfile>=0.14.0",
     "torch==2.8.0",
     "transformers<5.0",
-    "numpy>=2.0"
+    "numpy>=2.0",
 ]
 
 [project.optional-dependencies]
