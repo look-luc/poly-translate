@@ -86,6 +86,7 @@ def load_waxal_lang(
             config_name,
             split="train",
             streaming=streaming,
+            token=hf_token
         )
         if "audio" in ds.features:
             ds = ds.cast_column("audio", Audio(decode=False))
@@ -105,6 +106,7 @@ def load_waxal_lang(
                 data_files=parquet_glob,
                 split="train",
                 streaming=streaming,
+                token=hf_token
             )
             return _normalize_to_split_schema(
                 ds_pq,
@@ -128,7 +130,7 @@ def _build_asr_stream() -> IterableDataset:
 
     fleurs_list: list[IterableDataset] = []
     for lang in low_med_langs:
-        ds_f = load_dataset("google/fleurs", lang, split="train", streaming=True)
+        ds_f = load_dataset("google/fleurs", lang, split="train", streaming=True, token=hf_token)
         if "audio" in ds_f.features:
             ds_f = ds_f.cast_column("audio", Audio(decode=False))
         fleurs_list.append(
@@ -143,7 +145,7 @@ def _build_asr_stream() -> IterableDataset:
         )
 
     print("Grabbing Hypa-Speech-10k data...")
-    hypa_ds = load_dataset("hypaai/Hypa-Speech-10k", split="train", streaming=True)
+    hypa_ds = load_dataset("hypaai/Hypa-Speech-10k", split="train", streaming=True, token=hf_token)
     high_resource = {"english", "french", "spanish", "arabic"}
     either_low_med_raw = hypa_ds.filter(
         lambda x: _clean_str(x.get("src_lang")).lower() not in high_resource
@@ -175,7 +177,7 @@ def _build_asr_stream() -> IterableDataset:
         raise RuntimeError("No Google Waxal ASR subsets could be loaded.")
 
     ds_participant = load_dataset(
-        "lookitsluc1/participant_data", split="train", streaming=True
+        "lookitsluc1/participant_data", split="train", streaming=True, token=hf_token
     )
     if not isinstance(ds_participant, IterableDataset):
         ds_participant = ds_participant.to_iterable_dataset()
@@ -189,7 +191,7 @@ def _build_asr_stream() -> IterableDataset:
     )
 
     ds_flores = load_dataset(
-        "openlanguagedata/flores_plus", "default", split="train", streaming=True
+        "openlanguagedata/flores_plus", "default", split="train", streaming=True, token=hf_token
     )
     if not isinstance(ds_flores, IterableDataset):
         ds_flores = ds_flores.to_iterable_dataset()
@@ -214,6 +216,7 @@ def _build_sign_stream() -> IterableDataset:
         REPO_ID,
         split="train",
         streaming=True,
+        token=hf_token
     )
     sign_ds = _normalize_to_split_schema(
         sign_raw,
@@ -272,7 +275,7 @@ def _build_parallel_stream() -> IterableDataset:
     for config in smol_configs:
         print(f"Loading smol config {config}...")
         try:
-            ds_s = load_dataset("google/smol", name=config, split="train", streaming=True)
+            ds_s = load_dataset("google/smol", name=config, split="train", streaming=True, token=hf_token)
         except Exception as exc:
             print(f"Warning: skipping smol config {config} -> {exc}")
             continue
@@ -297,7 +300,7 @@ def _build_parallel_stream() -> IterableDataset:
     opus_streams: list[IterableDataset] = []
     for cfg in opus_configs:
         try:
-            ds_o = load_dataset("Helsinki-NLP/opus-100", cfg, split="train", streaming=True)
+            ds_o = load_dataset("Helsinki-NLP/opus-100", cfg, split="train", streaming=True, token=hf_token)
         except Exception:
             continue
 
