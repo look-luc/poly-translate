@@ -25,5 +25,5 @@ export LOCAL_OUTPUT_DIR="$SLURM_TMPDIR/outputs"
 module load uv
 module load python
 uv sync --locked
-uv run python -c "import transformers; print(transformers.__version__)"
+uv run python -c "login()"
 uv run run.py "$1" "$1"

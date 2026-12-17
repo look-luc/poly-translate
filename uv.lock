@@ -1102,7 +1102,7 @@ requires-dist = [
     { name = "dataset", specifier = ">=2.0.0" },
     { name = "datasets", specifier = ">=2.14.4" },
     { name = "dotenv", specifier = ">=0.9.9" },
-    { name = "huggingface-hub", specifier = ">=0.36.2" },
+    { name = "huggingface-hub", extras = ["cli"], specifier = ">=0.36.2" },
     { name = "librosa", specifier = ">=0.11.0" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "soundfile", specifier = ">=0.14.0" },
