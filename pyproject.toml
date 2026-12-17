@@ -16,6 +16,7 @@ dependencies = [
     "torch==2.8.0",
     "transformers>=5.0",
     "numpy>=2.0",
+    "dotenv>=0.9.9",
 ]
 
 [project.optional-dependencies]

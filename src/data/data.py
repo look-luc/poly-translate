@@ -1,5 +1,4 @@
 import os
-import random
 from typing import Any, Optional
 
 from datasets import (
@@ -11,6 +10,7 @@ from datasets import (
     get_dataset_config_names,
     load_dataset,
 )
+from dotenv import load_dotenv
 
 from src.data.fleurs import high_resource_data
 from src.data.sign_lang_data import build_sign_language_pool
@@ -18,6 +18,9 @@ from src.data.waxal_codes import WAXAL_LANG_CODE
 
 # Enable fast downloads for large files
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+
+load_dotenv()
+hf_token = os.getenv("HUGGINGFACE_TOKEN")
 
 REPO_ID = "SignerX/SignVerse-2M"
 DOWNLOAD_DIR = "./SignVerse-2M"
