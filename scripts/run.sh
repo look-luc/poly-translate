@@ -26,7 +26,7 @@ export LOCAL_OUTPUT_DIR="$SLURM_TMPDIR/outputs"
 
 module load uv
 module load python
-uv sync --locked
 uv lock --upgrade-package accelerate
 uv sync --locked
+uv run python -c "from huggingface_hub import login; login()"
 uv run run.py "$1" "$1"
