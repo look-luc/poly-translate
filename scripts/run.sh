@@ -16,6 +16,8 @@ mkdir -p "/projects/$USER/poly-translate/logs"
 
 SLURM_TMPDIR="${SLURM_SCRATCH:-/tmp/$USER/scratch}"
 export HF_HOME="/scratch/alpine/$USER/.cache/huggingface"
+export HF_HOME=/scratch/alpine/$USER/hf_cache
+export HF_DATASETS_CACHE=/scratch/alpine/$USER/hf_cache/datasets
 export CUDA_LAUNCH_BLOCKING=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 mkdir -p "$HF_HOME"

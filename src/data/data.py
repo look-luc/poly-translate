@@ -130,7 +130,7 @@ def _build_asr_stream() -> IterableDataset:
 
     fleurs_list: list[IterableDataset] = []
     for lang in low_med_langs:
-        ds_f = load_dataset("google/fleurs", lang, split="train", streaming=True, token=hf_token)
+        ds_f = load_dataset("google/fleurs", lang, split="dev", streaming=True, token=hf_token)
         if "audio" in ds_f.features:
             ds_f = ds_f.cast_column("audio", Audio(decode=False))
         fleurs_list.append(
