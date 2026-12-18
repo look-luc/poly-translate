@@ -30,13 +30,6 @@ SIGN_POOL_SPECS: list[SignDatasetSpec] = [
     # ASL
     SignDatasetSpec("Voxel51/WLASL", "ASL", "en", "isolated_gloss"),
     SignDatasetSpec("Dayeer/WLASL", "ASL", "en", "isolated_gloss"),
-    SignDatasetSpec(
-        "Siruyy/asl-static-landmarks-v1",
-        "ASL",
-        "en",
-        "fingerspelling",
-        quarantined=True,
-    ),
     SignDatasetSpec("ZahidYasinMittha/American-Sign-Language-Dataset", "ASL", "en", "isolated_gloss"),
     # Chinese Sign Language (CSL)
     SignDatasetSpec("ZechengLi19/CSL-News", "CSL", "zh", "continuous_translation"),
@@ -62,13 +55,7 @@ SIGN_POOL_SPECS: list[SignDatasetSpec] = [
     # Other Regional Sign Languages
     SignDatasetSpec("LangTech-MT/LSC-Parlament", "LSC", "ca", "continuous_translation"),
     SignDatasetSpec("AAILab/KSL-LEX", "KSL", "ko", "isolated_gloss"),
-    SignDatasetSpec(
-        "Namonpas/thai-sign-language-tsl51",
-        "TSL",
-        "th",
-        "isolated_gloss",
-        quarantined=True,
-    ),
+    load_dataset("Namonpas/thai-sign-language-tsl51"),
     SignDatasetSpec(
         "CrocoSign/pjm-data",
         "PJM",
