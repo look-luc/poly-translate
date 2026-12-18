@@ -19,6 +19,7 @@ dependencies = [
     "dotenv>=0.9.9",
     "torchvision>=0.23.0",
     "pillow>=13.0.0",
+    "accelerate>=1.16.0",
 ]
 
 [project.optional-dependencies]

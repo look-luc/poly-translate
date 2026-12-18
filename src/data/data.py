@@ -227,7 +227,7 @@ def _build_sign_stream() -> IterableDataset:
         media_ref_fn=lambda ex: ex.get("video") or ex.get("path") or ex.get("file") or "",
     )
 
-    pool_raw = build_sign_language_pool()
+    pool_raw = build_sign_language_pool(include_quarantined=False)
     pool_ds = _normalize_to_split_schema(
         pool_raw,
         split_type="sign language",
