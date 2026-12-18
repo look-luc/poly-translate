@@ -130,7 +130,7 @@ def _build_asr_stream() -> IterableDataset:
 
     fleurs_list: list[IterableDataset] = []
     for lang in low_med_langs:
-        ds_f = load_dataset("google/fleurs", lang, split="dev", streaming=True, token=hf_token)
+        ds_f = load_dataset("google/fleurs", lang, split="train", streaming=True, token=hf_token)
         if "audio" in ds_f.features:
             ds_f = ds_f.cast_column("audio", Audio(decode=False))
         fleurs_list.append(
@@ -191,7 +191,7 @@ def _build_asr_stream() -> IterableDataset:
     )
 
     ds_flores = load_dataset(
-        "openlanguagedata/flores_plus", "default", split="train", streaming=True, token=hf_token
+        "openlanguagedata/flores_plus", "default", split="dev", streaming=True, token=hf_token
     )
     if not isinstance(ds_flores, IterableDataset):
         ds_flores = ds_flores.to_iterable_dataset()
@@ -227,7 +227,7 @@ def _build_sign_stream() -> IterableDataset:
         media_ref_fn=lambda ex: ex.get("video") or ex.get("path") or ex.get("file") or "",
     )
 
-    pool_raw = build_sign_language_pool(streaming=True)
+    pool_raw = build_sign_language_pool()
     pool_ds = _normalize_to_split_schema(
         pool_raw,
         split_type="sign language",
