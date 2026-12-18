@@ -210,7 +210,7 @@ def _build_asr_stream() -> IterableDataset:
         + [participant_norm, flores_norm]
     )
 
-def _build_sign_stream() -> IterableDataset:
+def _build_sign_stream(sign_pool_raw:int=0) -> IterableDataset:
     print("Grabbing SignVerse-2M data...")
     sign_raw = load_dataset(
         REPO_ID,
@@ -227,22 +227,25 @@ def _build_sign_stream() -> IterableDataset:
         media_ref_fn=lambda ex: ex.get("video") or ex.get("path") or ex.get("file") or "",
     )
 
-    pool_raw = build_sign_language_pool(include_quarantined=False)
-    pool_ds = _normalize_to_split_schema(
-        pool_raw,
-        split_type="sign language",
-        source_name="sign_pool",
-        language_fn=lambda ex: (
-            ex.get("sign_language")
-            or ex.get("language")
-            or ex.get("caption_language")
-            or ""
-        ),
-        text_fn=lambda ex: ex.get("text") or "",
-        media_ref_fn=lambda ex: ex.get("media_ref") or "",
-    )
+    if sign_pool_raw == 1:
+        pool_raw = build_sign_language_pool(include_quarantined=False)
+        pool_ds = _normalize_to_split_schema(
+            pool_raw,
+            split_type="sign language",
+            source_name="sign_pool",
+            language_fn=lambda ex: (
+                ex.get("sign_language")
+                or ex.get("language")
+                or ex.get("caption_language")
+                or ""
+            ),
+            text_fn=lambda ex: ex.get("text") or "",
+            media_ref_fn=lambda ex: ex.get("media_ref") or "",
+        )
 
-    return concatenate_datasets([sign_ds, pool_ds])
+        return concatenate_datasets([sign_ds, pool_ds])
+    else:
+        return sign_ds
 
 def _extract_parallel_pair(row: dict[str, Any], cfg_fallback: str = "") -> tuple[str, str, str, str]:
     src_lang = _clean_str(row.get("src_lang"))

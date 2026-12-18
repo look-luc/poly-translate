@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, Optional
 
 from datasets import (
@@ -9,6 +10,7 @@ from datasets import (
     concatenate_datasets,
     load_dataset,
 )
+from huggingface_hub import snapshot_download
 
 
 @dataclass(frozen=True)
@@ -23,7 +25,7 @@ class SignDatasetSpec:
     gated: bool = False
     quarantined: bool = False
     text_keys: tuple[str, ...] = ("text", "caption", "sentence", "gloss", "label", "translation")
-    media_keys: tuple[str, ...] = ("video", "pose", "landmarks", "image", "path", "file")
+    media_keys: tuple[str, ...] = ("video", "pose", "landmarks", "sequences", "image", "path", "file")
 
 
 SIGN_POOL_SPECS: list[SignDatasetSpec] = [
@@ -31,18 +33,19 @@ SIGN_POOL_SPECS: list[SignDatasetSpec] = [
     SignDatasetSpec("Voxel51/WLASL", "ASL", "en", "isolated_gloss"),
     SignDatasetSpec("Dayeer/WLASL", "ASL", "en", "isolated_gloss"),
     SignDatasetSpec("ZahidYasinMittha/American-Sign-Language-Dataset", "ASL", "en", "isolated_gloss"),
+    SignDatasetSpec("PSewmuthu/How2Sign_Holistic", "ASL", "en", "continuous_translation"),
+    SignDatasetSpec("pedroodb/glosl-flores_asl", "ASL", "en", "continuous_translation"),
     # Chinese Sign Language (CSL)
     SignDatasetSpec("ZechengLi19/CSL-News", "CSL", "zh", "continuous_translation"),
     SignDatasetSpec("ZechengLi19/CSL-News_pose", "CSL", "zh", "continuous_translation"),
     SignDatasetSpec("rzhao/CSL-Clinic", "CSL", "zh", "continuous_translation", split="test"),
-    # Indian Sign Language (ISL)
-    SignDatasetSpec(
-        "Exploration-Lab/iSign",
-        "ISL",
-        "en/hi/indic",
-        "continuous_translation",
-        gated=True,
-    ),
+    # German Sign Language (DGS) — replacements for quarantined/gated continuous & fingerspelling pools
+    SignDatasetSpec("shakibyzn/phoenix14t-features", "DGS", "de", "continuous_translation"),
+    SignDatasetSpec("merterm/intensified-phoenix-14-t", "DGS", "de", "continuous_translation"),
+    SignDatasetSpec("fhswf/wholebody-pose-estimation-fingerspelling", "DGS", "de", "fingerspelling"),
+    # Indic Sign Languages — replacements for gated Exploration-Lab/iSign
+    SignDatasetSpec("Vedant3907/Hindi-Sign-Language-Dataset", "ISL/HI", "hi", "isolated_gloss"),
+    SignDatasetSpec("HarshadDeshmukh/Marathi-Sign-Language-Dataset", "ISL/MR", "mr", "isolated_gloss"),
     SignDatasetSpec("vidit031/isl-isolated-40words", "ISL", "en", "isolated_gloss"),
     SignDatasetSpec(
         "kirandevraj/ISL-Fingerspelling",
@@ -55,15 +58,16 @@ SIGN_POOL_SPECS: list[SignDatasetSpec] = [
     # Other Regional Sign Languages
     SignDatasetSpec("LangTech-MT/LSC-Parlament", "LSC", "ca", "continuous_translation"),
     SignDatasetSpec("AAILab/KSL-LEX", "KSL", "ko", "isolated_gloss"),
-    load_dataset("Namonpas/thai-sign-language-tsl51"),
-    SignDatasetSpec(
-        "CrocoSign/pjm-data",
-        "PJM",
-        "pl",
-        "continuous_translation",
-        quarantined=True,
-    ),
     SignDatasetSpec("CrocoSign/pjm-segments", "PJM", "pl", "continuous_translation"),
+    SignDatasetSpec("Ahmed-Alethary/arabic-sign-language-sigml", "ArSL", "ar", "isolated_gloss"),
+    SignDatasetSpec("Birat-Poudel/Nepali-Sign-Language-Character-Dataset", "NSL", "ne", "fingerspelling"),
+    SignDatasetSpec("joyzinhw/Brazilian-Sign-Language-Alphabet-Dataset", "Libras", "pt", "fingerspelling"),
+    # Archive / non-streaming repos (pull via snapshot_download into scratch instead of load_dataset)
+    SignDatasetSpec("Kateht/VOYA_VSL", "VSL", "vi", "landmarks_only", quarantined=True),
+    SignDatasetSpec("AnnaKlez/STS-Mocap-v1", "STS", "sv", "landmarks_only", quarantined=True),
+    SignDatasetSpec("Siruyy/asl-static-landmarks-v1", "ASL", "en", "fingerspelling", quarantined=True),
+    SignDatasetSpec("Namonpas/thai-sign-language-tsl51", "TSL", "th", "isolated_gloss", quarantined=True),
+    SignDatasetSpec("CrocoSign/pjm-data", "PJM", "pl", "continuous_translation", quarantined=True),
     SignDatasetSpec(
         "PishangShedappp/malaysian-sign-language-dataset-v1",
         "MSL",
@@ -71,16 +75,7 @@ SIGN_POOL_SPECS: list[SignDatasetSpec] = [
         "isolated_gloss",
         quarantined=True,
     ),
-    SignDatasetSpec(
-        "Bakhtyar12/Pakistani-Sign-Language",
-        "PSL",
-        "ur/en",
-        "isolated_gloss",
-        quarantined=True,
-    ),
-    SignDatasetSpec("Ahmed-Alethary/arabic-sign-language-sigml", "ArSL", "ar", "isolated_gloss"),
-    SignDatasetSpec("Birat-Poudel/Nepali-Sign-Language-Character-Dataset", "NSL", "ne", "fingerspelling"),
-    SignDatasetSpec("joyzinhw/Brazilian-Sign-Language-Alphabet-Dataset", "Libras", "pt", "fingerspelling"),
+    SignDatasetSpec("Bakhtyar12/Pakistani-Sign-Language", "PSL", "ur/en", "isolated_gloss", quarantined=True),
 ]
 
 UNIFIED_SIGN_FEATURES = Features(
@@ -123,9 +118,15 @@ def load_single_sign_spec(
     streaming: bool = True,
     token: Optional[str] = None,
     include_quarantined: bool = False,
+    log_quarantined: bool = False,
 ) -> Optional[IterableDataset]:
     if spec.quarantined and not include_quarantined:
-        print(f"Skipping quarantined sign repo: {spec.repo_id} ({spec.sign_language})")
+        if log_quarantined:
+            print(f"Skipping quarantined sign repo: {spec.repo_id} ({spec.sign_language})")
+        return None
+
+    if spec.gated and not token:
+        print(f"Skipping gated sign repo (no token): {spec.repo_id} ({spec.sign_language})")
         return None
 
     splits_to_try = (spec.split, *(s for s in spec.fallback_splits if s != spec.split))
@@ -157,9 +158,11 @@ def load_single_sign_spec(
             )
         except Exception as exc:
             last_exc = exc
+            if spec.gated and ("gated" in str(exc).lower() or "401" in str(exc) or "403" in str(exc)):
+                print(f"Skipping gated sign repo (no access): {spec.repo_id} ({spec.sign_language})")
+                return None
 
-    reason = "gated/unauthorized" if spec.gated else "unsupported/missing split or config"
-    print(f"Warning: skipping {spec.repo_id} ({spec.sign_language}, {reason}) -> {last_exc}")
+    print(f"Warning: skipping {spec.repo_id} ({spec.sign_language}) -> {last_exc}")
     return None
 
 
@@ -167,6 +170,7 @@ def build_sign_language_pool(
     specs: Iterable[SignDatasetSpec] = SIGN_POOL_SPECS,
     only_sentence_translation: bool = False,
     include_quarantined: bool = False,
+    log_quarantined: bool = False,
 ) -> IterableDataset:
     hf_token = os.getenv("HUGGINGFACE_TOKEN") or os.getenv("HF_TOKEN")
     streams: list[IterableDataset] = []
@@ -178,6 +182,7 @@ def build_sign_language_pool(
             streaming=True,
             token=hf_token,
             include_quarantined=include_quarantined,
+            log_quarantined=log_quarantined,
         )
         if stream is not None:
             streams.append(stream)
@@ -186,3 +191,31 @@ def build_sign_language_pool(
         raise RuntimeError("No sign language streams were successfully loaded.")
 
     return concatenate_datasets(streams)
+
+
+def download_quarantined_snapshots(
+    dest_root: str | Path,
+    specs: Iterable[SignDatasetSpec] = SIGN_POOL_SPECS,
+) -> dict[str, Path]:
+    hf_token = os.getenv("HUGGINGFACE_TOKEN") or os.getenv("HF_TOKEN")
+    root = Path(dest_root)
+    downloaded: dict[str, Path] = {}
+
+    for spec in specs:
+        if not spec.quarantined:
+            continue
+        target_dir = root / spec.repo_id.replace("/", "__")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            local_path = snapshot_download(
+                repo_id=spec.repo_id,
+                repo_type="dataset",
+                local_dir=str(target_dir),
+                token=hf_token,
+            )
+            downloaded[spec.repo_id] = Path(local_path)
+            print(f"Downloaded {spec.repo_id} -> {local_path}")
+        except Exception as exc:
+            print(f"Warning: failed snapshot download for {spec.repo_id} -> {exc}")
+
+    return downloaded
