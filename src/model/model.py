@@ -402,33 +402,45 @@ class System:
 
     @staticmethod
     def assert_matches_route(batch, expected_route):
-        if isinstance(batch,DataFrame) or isinstance(batch,Series):
-            batch_routes = batch["split type"].unique()
+        if isinstance(batch, (DataFrame, Series)):
+            col = "split type" if "split type" in batch else "split_type"
+            batch_routes = list(batch[col].unique())
         elif isinstance(batch, list) and all(isinstance(item, dict) for item in batch):
             batch_routes = list(
                 dict.fromkeys(
-                    row["split type"] for row in batch if "split type" in row
+                    row.get("split_type") or row.get("split type")
+                    for row in batch
+                    if ("split_type" in row or "split type" in row)
                 )
             )
-        elif isinstance(batch, dict) and all(isinstance(v, list) for v in batch.values()):
-            batch_routes = list(dict.fromkeys(batch["split type"]))
+        elif isinstance(batch, dict):
+            routes_val = batch.get("split_type") or batch.get("split type")
+            if isinstance(routes_val, list):
+                batch_routes = list(dict.fromkeys(routes_val))
+            elif isinstance(routes_val, str):
+                batch_routes = [routes_val]
+            elif all(isinstance(v, list) for v in batch.values()) and "split type" in batch:
+                batch_routes = list(dict.fromkeys(batch["split type"]))
+            else:
+                raise ValueError(f"batch of {type(batch)} type with unsupported/missing route metadata")
         else:
             raise ValueError(f"batch of {type(batch)} type")
 
         if len(batch_routes) != 1 or batch_routes[0] != expected_route:
             raise ValueError(f"Route mismatch: expected {expected_route}, got {str(batch_routes)}")
 
-        if expected_route.lower() == "asr":
+        route_lower = expected_route.lower()
+        if route_lower == "asr":
             if batch.get("audio_input_features") is None:
                 raise ValueError("ASR route requires audio_input_features")
-        elif expected_route.lower() == "sign language":
+        elif route_lower == "sign language":
             if batch.get("pixel_values_videos") is None and batch.get("pose_input") is None:
                 raise ValueError("Sign route requires pixel_values_videos or pose_input")
-            elif batch.get("prefix_ids") is None or batch.get("target_ids") is None:
-                raise ValueError("Parallel route requires prefix_ids and target_ids")
-        elif expected_route.lower() == "parallel":
-            if batch.get("prefix_ids") is None or batch.get("target_ids") is None:
-                raise ValueError("Parallel route requires prefix_ids and target_ids")
+        elif route_lower == "parallel":
+            has_prefix = batch.get("prefix_ids") is not None or batch.get("prefix_embeds") is not None
+            has_target = batch.get("target_ids") is not None or batch.get("target_embeds") is not None
+            if not has_prefix or not has_target:
+                raise ValueError("Parallel route requires prefix and target ids/embeds")
         else:
             raise ValueError(f"Unknown route: {expected_route}")
 

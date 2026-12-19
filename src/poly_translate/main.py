@@ -50,7 +50,10 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
             prefix_embeds = embed_layer(padded_prefix.to(embed_device)).detach().cpu()
             target_embeds = embed_layer(padded_target.to(embed_device)).detach().cpu()
 
+        split_types = [item.get("split_type", "") for item in batch]
+
         return {
+            "split_type": split_types,
             "prefix_embeds": prefix_embeds,
             "prefix_mask": prefix_mask,
             "target_embeds": target_embeds,
