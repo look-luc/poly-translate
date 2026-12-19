@@ -6,6 +6,46 @@ from torch.utils.data import DataLoader
 
 from src.data.data import build_all_splits, get_data
 from src.model.model import System
+from typing import Any
+import io
+import numpy as np
+import soundfile as sf
+import torch
+from torch.nn.utils.rnn import pad_sequence
+
+
+def _load_audio_16k(media_ref, target_sr: int = 16000) -> np.ndarray | None:
+    if not media_ref:
+        return None
+    try:
+        if isinstance(media_ref, dict):
+            if media_ref.get("array") is not None:
+                wav = np.asarray(media_ref["array"], dtype=np.float32)
+                sr = int(media_ref.get("sampling_rate", target_sr))
+            elif media_ref.get("bytes") is not None:
+                wav, sr = sf.read(io.BytesIO(media_ref["bytes"]), dtype="float32")
+            elif media_ref.get("path"):
+                wav, sr = sf.read(media_ref["path"], dtype="float32")
+            else:
+                return None
+        elif isinstance(media_ref, (bytes, bytearray)):
+            wav, sr = sf.read(io.BytesIO(media_ref), dtype="float32")
+        elif isinstance(media_ref, str) and media_ref.startswith(("http://", "https://")):
+            return None
+        else:
+            wav, sr = sf.read(media_ref, dtype="float32")
+
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != target_sr and len(wav) > 0:
+            # Lightweight linear/FFT fallback; prefer torchaudio/librosa if installed
+            new_len = int(round(len(wav) * target_sr / sr))
+            x_old = np.linspace(0.0, 1.0, num=len(wav), endpoint=False)
+            x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+            wav = np.interp(x_new, x_old, wav).astype(np.float32)
+        return wav.astype(np.float32)
+    except Exception:
+        return None
 
 
 def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -100):
@@ -15,12 +55,20 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
 
     embed_layer = system.llm_model.get_input_embeddings()
     embed_device = embed_layer.weight.device
+    target_sr = int(getattr(system.asr_feature_extractor, "sampling_rate", 16000))
 
-    def collate_fn(batch: list[dict]) -> dict[str, torch.Tensor]:
+    def collate_fn(batch: list[dict]) -> dict[str, Any]:
         prefix_id_list: list[torch.Tensor] = []
         target_id_list: list[torch.Tensor] = []
+        split_types: list[str] = []
 
-        for item in batch:
+        asr_wavs: list[np.ndarray] = []
+        asr_indices: list[int] = []
+
+        for idx, item in enumerate(batch):
+            split_type = item.get("split_type", "")
+            split_types.append(split_type)
+
             prompt = f"[{item['source']} | {item['language']}] "
             target = item["text"]
 
@@ -36,6 +84,12 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
             prefix_id_list.append(torch.tensor(p_ids, dtype=torch.long))
             target_id_list.append(torch.tensor(t_ids, dtype=torch.long))
 
+            if split_type == "asr":
+                wav = _load_audio_16k(item.get("media_ref"), target_sr=target_sr)
+                if wav is not None and wav.size > 0:
+                    asr_wavs.append(wav)
+                    asr_indices.append(idx)
+
         padded_prefix = pad_sequence(
             prefix_id_list, batch_first=True, padding_value=tokenizer.pad_token_id
         )
@@ -50,10 +104,9 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
             prefix_embeds = embed_layer(padded_prefix.to(embed_device)).detach().cpu()
             target_embeds = embed_layer(padded_target.to(embed_device)).detach().cpu()
 
-        split_types = [item.get("split_type", "") for item in batch]
-
-        return {
+        out: dict[str, Any] = {
             "split_type": split_types,
+            "prefix_ids": padded_prefix,
             "prefix_embeds": prefix_embeds,
             "prefix_mask": prefix_mask,
             "target_embeds": target_embeds,
@@ -61,7 +114,36 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
             "label_mask": label_mask,
         }
 
-    return collate_fn
+        if asr_wavs:
+            feats = system.asr_feature_extractor(
+                asr_wavs,
+                sampling_rate=target_sr,
+                return_tensors="pt",
+                padding=True,
+                return_attention_mask=True,
+            )
+            feat_tensor = feats["input_features"]
+            full_feats = torch.zeros(
+                (len(batch), *feat_tensor.shape[1:]),
+                dtype=feat_tensor.dtype,
+            )
+            for row_i, batch_i in enumerate(asr_indices):
+                full_feats[batch_i] = feat_tensor[row_i]
+            out["audio_input_features"] = full_feats
+
+            if "attention_mask" in feats:
+                mask_tensor = feats["attention_mask"]
+                full_mask = torch.zeros(
+                    (len(batch), *mask_tensor.shape[1:]),
+                    dtype=mask_tensor.dtype,
+                )
+                for row_i, batch_i in enumerate(asr_indices):
+                    full_mask[batch_i] = mask_tensor[row_i]
+                out["audio_attention_mask"] = full_mask
+
+        return out
+
+    return collate_fn    return collate_fn
 
 def main(train:bool, eval_after:bool) -> None:
     raw_data = get_data(streaming=True)
