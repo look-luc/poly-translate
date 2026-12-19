@@ -1,17 +1,15 @@
+import io
 import os
+from typing import Any
 
+import numpy as np
+import soundfile as sf
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from src.data.data import build_all_splits, get_data
 from src.model.model import System
-from typing import Any
-import io
-import numpy as np
-import soundfile as sf
-import torch
-from torch.nn.utils.rnn import pad_sequence
 
 
 def _load_audio_16k(media_ref, target_sr: int = 16000) -> np.ndarray | None:
@@ -143,7 +141,7 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
 
         return out
 
-    return collate_fn    return collate_fn
+    return collate_fn
 
 def main(train:bool, eval_after:bool) -> None:
     raw_data = get_data(streaming=True)
