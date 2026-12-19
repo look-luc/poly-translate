@@ -44,7 +44,10 @@ class System:
         # 2. Speech encoder (w2v-bert-2.0 outputs frame-level hidden states)
         self.asr_feature_extractor = AutoFeatureExtractor.from_pretrained(asr_model)
         self.asr_model = Wav2Vec2BertModel.from_pretrained(asr_model).to(self.device)
-        self.processor = AutoProcessor.from_pretrained(asr_model)
+        try:
+            self.processor = AutoProcessor.from_pretrained(asr_model)
+        except (TypeError, ValueError, OSError):
+            self.processor = None
 
         # 3. Continuous video encoder (use VideoMAEModel for features, not PreTraining)
         self.sign_image_processor = VideoMAEImageProcessor.from_pretrained(sign_lang_model)

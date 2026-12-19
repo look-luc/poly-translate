@@ -24,9 +24,14 @@ mkdir -p "$HF_HOME"
 
 export LOCAL_OUTPUT_DIR="$SLURM_TMPDIR/outputs"
 
+set -a
+source .env
+set +a
+
 module load uv
 module load python
-uv add accelerate
 uv sync --locked
-uv run python -c "from huggingface_hub import login; login()"
+if [ -n "$HF_TOKEN_VAL" ]; then
+    uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_KEY'])"
+fi
 uv run run.py "$1" "$1"
