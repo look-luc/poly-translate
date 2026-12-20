@@ -50,6 +50,13 @@ def _clean_media_ref(val: Any) -> Any:
         return bytes(val)
     return str(val).strip()
 
+def _clean_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, dict):
+        return str(val.get("path") or val.get("bytes") or "").strip()
+    return str(val).strip()
+
 def _normalize_to_split_schema(
     ds: IterableDataset,
     split_type: str,
