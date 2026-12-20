@@ -294,6 +294,9 @@ class System:
                     with torch.autocast(
                         device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
                     ):
+                        if split_name.lower() == "asr" and batch.get("has_valid_audio") is False:
+                            continue
+
                         if split_name == "default":
                             # Fallback if a single unlabelled DataLoader was passed directly
                             prefix_ids = batch["prefix_ids"].to(self.device)

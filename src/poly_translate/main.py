@@ -12,24 +12,30 @@ from src.data.data import build_all_splits, get_data
 from src.model.model import System
 
 
-def _load_audio_16k(media_ref, target_sr: int = 16000) -> np.ndarray | None:
-    if not media_ref:
-        return None
+def _load_audio_16k(
+    media_ref,
+    media_bytes: bytes | bytearray | None = None,
+    target_sr: int = 16000,
+) -> np.ndarray | None:
     try:
-        if isinstance(media_ref, dict):
+        if media_bytes:
+            wav, sr = sf.read(io.BytesIO(bytes(media_bytes)), dtype="float32")
+        elif not media_ref:
+            return None
+        elif isinstance(media_ref, dict):
             if media_ref.get("array") is not None:
                 wav = np.asarray(media_ref["array"], dtype=np.float32)
                 sr = int(media_ref.get("sampling_rate", target_sr))
             elif media_ref.get("bytes") is not None:
                 wav, sr = sf.read(io.BytesIO(media_ref["bytes"]), dtype="float32")
-            elif media_ref.get("path"):
+            elif media_ref.get("path") and os.path.exists(media_ref["path"]):
                 wav, sr = sf.read(media_ref["path"], dtype="float32")
             else:
                 return None
         elif isinstance(media_ref, (bytes, bytearray)):
             wav, sr = sf.read(io.BytesIO(media_ref), dtype="float32")
         elif isinstance(media_ref, str):
-            if media_ref.startswith(("http://", "https://", "{")):
+            if media_ref.startswith(("http://", "https://", "{")) or not os.path.exists(media_ref):
                 return None
             wav, sr = sf.read(media_ref, dtype="float32")
         else:
@@ -44,7 +50,7 @@ def _load_audio_16k(media_ref, target_sr: int = 16000) -> np.ndarray | None:
             wav = np.interp(x_new, x_old, wav).astype(np.float32)
         return wav.astype(np.float32)
     except Exception as exc:
-        print(f"Warning: failed to decode ASR audio ref ({type(media_ref).__name__}): {exc}")
+        print(f"Warning: failed to decode ASR audio ref ({media_ref!r}): {exc}")
         return None
 
 
@@ -85,7 +91,11 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
             target_id_list.append(torch.tensor(t_ids, dtype=torch.long))
 
             if split_type == "asr":
-                wav = _load_audio_16k(item.get("media_ref"), target_sr=target_sr)
+                wav = _load_audio_16k(
+                    item.get("media_ref"),
+                    media_bytes=item.get("media_bytes"),
+                    target_sr=target_sr,
+                )
                 if wav is not None and wav.size > 0:
                     asr_wavs.append(wav)
                     asr_indices.append(idx)
@@ -114,6 +124,7 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
             "label_mask": label_mask,
         }
 
+        out["has_valid_audio"] = bool(asr_wavs)
         if asr_wavs:
             feats = system.asr_feature_extractor(
                 asr_wavs,

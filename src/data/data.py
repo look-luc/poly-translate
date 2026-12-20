@@ -34,21 +34,9 @@ NORMALIZED_FEATURES = Features(
         "prompt_text": Value("string"),
         "text": Value("string"),
         "media_ref": Value("string"),
+        "media_bytes": Value("binary"),
     }
 )
-
-
-def _clean_media_ref(val: Any) -> Any:
-    if val is None:
-        return ""
-    if isinstance(val, dict):
-        # Keep dict if it carries bytes/array/path so collate can decode it
-        if any(k in val and val[k] is not None for k in ("array", "bytes", "path")):
-            return val
-        return ""
-    if isinstance(val, (bytes, bytearray)):
-        return bytes(val)
-    return str(val).strip()
 
 def _clean_str(val: Any) -> str:
     if val is None:
@@ -56,6 +44,16 @@ def _clean_str(val: Any) -> str:
     if isinstance(val, dict):
         return str(val.get("path") or val.get("bytes") or "").strip()
     return str(val).strip()
+
+def _extract_media_bytes(val: Any) -> bytes:
+    if isinstance(val, dict):
+        raw = val.get("bytes")
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+        return b""
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val)
+    return b""
 
 def _normalize_to_split_schema(
     ds: IterableDataset,
@@ -69,14 +67,16 @@ def _normalize_to_split_schema(
     """Normalize a streaming dataset into NORMALIZED_FEATURES without decoding heavy media."""
     cols_to_remove = [c for c in ds.column_names if c not in NORMALIZED_FEATURES]
 
-    def _map_row(ex: dict[str, Any]) -> dict[str, str]:
+    def _map_row(ex: dict[str, Any]) -> dict[str, Any]:
+        raw_media = media_ref_fn(ex) if media_ref_fn is not None else ""
         return {
             "split_type": split_type,
             "source": source_name,
             "language": _clean_str(language_fn(ex)),
             "prompt_text": _clean_str(prompt_text_fn(ex)) if prompt_text_fn is not None else "",
             "text": _clean_str(text_fn(ex)),
-            "media_ref": _clean_str(media_ref_fn(ex)) if media_ref_fn is not None else "",
+            "media_ref": _clean_str(raw_media),
+            "media_bytes": _extract_media_bytes(raw_media),
         }
 
     return ds.map(
@@ -101,7 +101,7 @@ def load_waxal_lang(
             token=hf_token
         )
         if "audio" in ds.features:
-            ds = ds.cast_column("audio", Audio(decode=False))
+            ds = ds.cast_column("audio", Audio(decode=True))
         return _normalize_to_split_schema(
             ds,
             split_type="asr",
@@ -144,7 +144,7 @@ def _build_asr_stream() -> IterableDataset:
     for lang in low_med_langs:
         ds_f = load_dataset("google/fleurs", lang, split="train", streaming=True, token=hf_token)
         if "audio" in ds_f.features:
-            ds_f = ds_f.cast_column("audio", Audio(decode=False))
+            ds_f = ds_f.cast_column("audio", Audio(decode=True))
         fleurs_list.append(
             _normalize_to_split_schema(
                 ds_f,
