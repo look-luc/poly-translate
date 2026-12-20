@@ -28,21 +28,23 @@ def _load_audio_16k(media_ref, target_sr: int = 16000) -> np.ndarray | None:
                 return None
         elif isinstance(media_ref, (bytes, bytearray)):
             wav, sr = sf.read(io.BytesIO(media_ref), dtype="float32")
-        elif isinstance(media_ref, str) and media_ref.startswith(("http://", "https://")):
-            return None
-        else:
+        elif isinstance(media_ref, str):
+            if media_ref.startswith(("http://", "https://", "{")):
+                return None
             wav, sr = sf.read(media_ref, dtype="float32")
+        else:
+            return None
 
         if wav.ndim > 1:
             wav = wav.mean(axis=1)
         if sr != target_sr and len(wav) > 0:
-            # Lightweight linear/FFT fallback; prefer torchaudio/librosa if installed
             new_len = int(round(len(wav) * target_sr / sr))
             x_old = np.linspace(0.0, 1.0, num=len(wav), endpoint=False)
             x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
             wav = np.interp(x_new, x_old, wav).astype(np.float32)
         return wav.astype(np.float32)
-    except Exception:
+    except Exception as exc:
+        print(f"Warning: failed to decode ASR audio ref ({type(media_ref).__name__}): {exc}")
         return None
 
 

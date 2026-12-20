@@ -38,11 +38,16 @@ NORMALIZED_FEATURES = Features(
 )
 
 
-def _clean_str(val: Any) -> str:
+def _clean_media_ref(val: Any) -> Any:
     if val is None:
         return ""
     if isinstance(val, dict):
-        return str(val.get("path") or val.get("bytes") or "").strip()
+        # Keep dict if it carries bytes/array/path so collate can decode it
+        if any(k in val and val[k] is not None for k in ("array", "bytes", "path")):
+            return val
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val)
     return str(val).strip()
 
 def _normalize_to_split_schema(
