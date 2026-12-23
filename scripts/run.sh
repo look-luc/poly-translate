@@ -28,6 +28,9 @@ set -a
 source .env
 set +a
 
+export HF_TOKEN="${HF_TOKEN:-${HUGGINGFACE_TOKEN:-${HF_KEY:-}}}"
+export HUGGINGFACE_TOKEN="${HUGGINGFACE_TOKEN:-$HF_TOKEN}"
+
 module load uv
 module load python
 uv sync --locked
