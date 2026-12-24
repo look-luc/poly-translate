@@ -23,7 +23,7 @@ class System:
         sign_lang_model: str = "MCG-NJU/videomae-base",
         llm_backbone_model_name: str = "Qwen/Qwen3.5-9B",
     ) -> None:
-        self.device: str = (
+        self.device = (
             "cuda"
             if torch.cuda.is_available()
             else "mps"
@@ -40,18 +40,34 @@ class System:
         )
         if self.device != "cuda":
             self.llm_model.to(self.device)
+        model_dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
 
-        # 2. Speech encoder (w2v-bert-2.0 outputs frame-level hidden states)
+        # 2. Speech encoder (match backbone dtype to cut VRAM in half)
         self.asr_feature_extractor = AutoFeatureExtractor.from_pretrained(asr_model)
-        self.asr_model = Wav2Vec2BertModel.from_pretrained(asr_model).to(self.device)
+        self.asr_model = Wav2Vec2BertModel.from_pretrained(
+            asr_model,
+            dtype=model_dtype,
+        ).to(self.device)
+
         try:
             self.processor = AutoProcessor.from_pretrained(asr_model)
         except (TypeError, ValueError, OSError):
             self.processor = None
 
-        # 3. Continuous video encoder (use VideoMAEModel for features, not PreTraining)
+        # 3. Continuous video encoder
         self.sign_image_processor = VideoMAEImageProcessor.from_pretrained(sign_lang_model)
-        self.sign_video_model = VideoMAEModel.from_pretrained(sign_lang_model).to(self.device)
+        self.sign_video_model = VideoMAEModel.from_pretrained(
+            sign_lang_model,
+            dtype=model_dtype,
+        ).to(self.device)
+
+        # Gradient checkpointing on LLM backbone to reduce activation memory
+        if hasattr(self.llm_model, "gradient_checkpointing_enable"):
+            self.llm_model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+            if hasattr(self.llm_model.config, "use_cache"):
+                self.llm_model.config.use_cache = False
 
         # 4. Trainable projectors into Qwen3.6-27B's hidden space
         text_cfg = getattr(self.llm_model.config, "text_config", self.llm_model.config)
@@ -202,13 +218,13 @@ class System:
 
     def _collect_end_to_end_params(
         self,
-        unfreeze_top_asr: bool = True,
-        unfreeze_top_sign: bool = True
+        unfreeze_top_asr: bool = False,
+        unfreeze_top_sign: bool = False,
+        train_llm_backbone: bool = False,
     ) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
         backbone_params: list[nn.Parameter] = []
         head_params: list[nn.Parameter] = []
 
-        # Keep helper methods untouched; set requires_grad on model parameters for end-to-end training
         for param in self.asr_model.parameters():
             param.requires_grad = bool(unfreeze_top_asr)
             if param.requires_grad:
@@ -220,8 +236,9 @@ class System:
                 backbone_params.append(param)
 
         for param in self.llm_model.parameters():
-            param.requires_grad = True
-            backbone_params.append(param)
+            param.requires_grad = bool(train_llm_backbone)
+            if param.requires_grad:
+                backbone_params.append(param)
 
         for param in self.audio_projector.parameters():
             param.requires_grad = True
@@ -245,8 +262,10 @@ class System:
         optimizer: Optimizer | None = None,
         lr: float = 1e-3,
         weight_decay: float = 0.01,
-        unfreeze_top_asr: bool = True,
-        unfreeze_top_sign: bool = True,
+        unfreeze_top_asr: bool = False,
+        unfreeze_top_sign: bool = False,
+        train_llm_backbone: bool = False,
+        grad_accum_steps: int = 1,
         audio_pool_stride: int = 4,
         sign_pool_stride: int = 2,
         vel_loss_weight: float = 0.5,
@@ -258,19 +277,27 @@ class System:
         eval_save_path: str | None = None,
         eval_every_epoch: bool = False,
     ) -> list[float]:
+        if grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {grad_accum_steps}")
+
         backbone_params, head_params = self._collect_end_to_end_params(
             unfreeze_top_asr=unfreeze_top_asr,
             unfreeze_top_sign=unfreeze_top_sign,
+            train_llm_backbone=train_llm_backbone,
         )
         trainable_params = backbone_params + head_params
 
         if optimizer is None:
-            opt: Optimizer = optim.AdamW(
-                [
-                    {"params": backbone_params, "lr": lr * 0.1, "weight_decay": weight_decay},
-                    {"params": head_params, "lr": lr, "weight_decay": weight_decay},
-                ]
-            )
+            param_groups = []
+            if backbone_params:
+                param_groups.append(
+                    {"params": backbone_params, "lr": lr * 0.1, "weight_decay": weight_decay}
+                )
+            if head_params:
+                param_groups.append(
+                    {"params": head_params, "lr": lr, "weight_decay": weight_decay}
+                )
+            opt: Optimizer = optim.AdamW(param_groups)
         else:
             opt = optimizer
 
@@ -288,9 +315,11 @@ class System:
             self.set_training_mode(True)
 
             for split_name, loader in split_loaders.items():
-                for batch in loader:
-                    opt.zero_grad()
+                opt.zero_grad()
+                accum_counter = 0
+                pending_step = False
 
+                for batch in loader:
                     with torch.autocast(
                         device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
                     ):
@@ -375,12 +404,24 @@ class System:
                                 ignore_idx=ignore_idx,
                             )
 
-                    loss.backward()
+                    raw_loss_val = float(loss.item())
+                    step_losses.append(raw_loss_val)
+
+                    scaled_loss = loss / grad_accum_steps
+                    scaled_loss.backward()
+                    accum_counter += 1
+                    pending_step = True
+
+                    if accum_counter % grad_accum_steps == 0:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
+                        opt.step()
+                        opt.zero_grad()
+                        pending_step = False
+
+                if pending_step:
                     torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip_norm)
                     opt.step()
-
-                    loss_val = float(loss.item())
-                    step_losses.append(loss_val)
+                    opt.zero_grad()
 
             if eval_loaders is not None and eval_every_epoch:
                 epoch_path = (

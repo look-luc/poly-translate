@@ -84,7 +84,12 @@ def _load_audio_16k(
         return None
 
 
-def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -100):
+def make_collate_fn(
+    system: System,
+    max_length: int = 512,
+    ignore_idx: int = -100,
+    max_audio_seconds: float = 20.0,
+):
     tokenizer = getattr(system.llm_processor, "tokenizer", system.llm_processor)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -126,7 +131,10 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
                     media_bytes=item.get("media_bytes"),
                     target_sr=target_sr,
                 )
+                max_audio_samples = int(max_audio_seconds * target_sr)
                 if wav is not None and wav.size > 0:
+                    if max_audio_samples > 0 and wav.shape[0] > max_audio_samples:
+                        wav = wav[:max_audio_samples]
                     asr_wavs.append(wav)
                     asr_indices.append(idx)
 
@@ -194,7 +202,8 @@ def main(train: bool, eval_after: bool) -> None:
     system = System()
     collate_fn = make_collate_fn(system)
 
-    batch_size = 32
+    batch_size = 4
+    grad_accum_steps = 8
     train_loaders = {
         split_name: DataLoader(
             ds,
@@ -224,8 +233,12 @@ def main(train: bool, eval_after: bool) -> None:
     if train:
         system.train(
             data=train_loaders,
+            batch_size=batch_size,
+            unfreeze_top_asr = True,
+            unfreeze_top_sign = True,
+            grad_accum_steps=grad_accum_steps,
             eval_loaders=None,
-            eval_every_epoch=False,
+            eval_every_epoch=True,
         )
 
     if eval_after:
