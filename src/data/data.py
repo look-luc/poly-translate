@@ -16,10 +16,11 @@ from src.data.fleurs import high_resource_data
 from src.data.sign_lang_data import build_sign_language_pool
 from src.data.waxal_codes import WAXAL_LANG_CODE
 
+# Enable fast downloads for large files
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
 load_dotenv()
-hf_token = os.getenv("HUGGINGFACE_TOKEN") or os.getenv("HF_TOKEN")
+hf_token = os.getenv("HUGGINGFACE_TOKEN")
 
 REPO_ID = "SignerX/SignVerse-2M"
 DOWNLOAD_DIR = "./SignVerse-2M"
@@ -41,19 +42,7 @@ def _clean_str(val: Any) -> str:
     if val is None:
         return ""
     if isinstance(val, dict):
-        return str(val.get("path") or "").strip()
-    return str(val).strip()
-
-def _extract_media_ref(val: Any) -> str:
-    if val is None:
-        return ""
-    if isinstance(val, dict):
-        path = val.get("path")
-        if path:
-            return str(path).strip()
-        return ""
-    if isinstance(val, (bytes, bytearray)):
-        return ""
+        return str(val.get("path") or val.get("bytes") or "").strip()
     return str(val).strip()
 
 def _extract_media_bytes(val: Any) -> bytes:
@@ -75,10 +64,7 @@ def _normalize_to_split_schema(
     prompt_text_fn=None,
     media_ref_fn=None,
 ) -> IterableDataset:
-    """Normalize a streaming dataset into NORMALIZED_FEATURES without decoding audio via torchcodec."""
-    if "audio" in ds.features:
-        ds = ds.cast_column("audio", Audio(decode=False))
-
+    """Normalize a streaming dataset into NORMALIZED_FEATURES without decoding heavy media."""
     cols_to_remove = [c for c in ds.column_names if c not in NORMALIZED_FEATURES]
 
     def _map_row(ex: dict[str, Any]) -> dict[str, Any]:
@@ -89,7 +75,7 @@ def _normalize_to_split_schema(
             "language": _clean_str(language_fn(ex)),
             "prompt_text": _clean_str(prompt_text_fn(ex)) if prompt_text_fn is not None else "",
             "text": _clean_str(text_fn(ex)),
-            "media_ref": _extract_media_ref(raw_media),
+            "media_ref": _clean_str(raw_media),
             "media_bytes": _extract_media_bytes(raw_media),
         }
 
@@ -98,7 +84,6 @@ def _normalize_to_split_schema(
         remove_columns=cols_to_remove,
         features=NORMALIZED_FEATURES,
     ).filter(lambda ex: len(ex["text"]) > 0)
-
 
 def load_waxal_lang(
     waxal_lang: str,
@@ -113,8 +98,10 @@ def load_waxal_lang(
             config_name,
             split="train",
             streaming=streaming,
-            token=hf_token,
+            token=hf_token
         )
+        if "audio" in ds.features:
+            ds = ds.cast_column("audio", Audio(decode=True))
         return _normalize_to_split_schema(
             ds,
             split_type="asr",
@@ -131,7 +118,7 @@ def load_waxal_lang(
                 data_files=parquet_glob,
                 split="train",
                 streaming=streaming,
-                token=hf_token,
+                token=hf_token
             )
             return _normalize_to_split_schema(
                 ds_pq,
@@ -148,7 +135,6 @@ def load_waxal_lang(
             )
             return None
 
-
 def _build_asr_stream() -> IterableDataset:
     print("Grabbing FLEURS data...")
     all_langs = [c for c in get_dataset_config_names("google/fleurs") if c != "all"]
@@ -157,6 +143,8 @@ def _build_asr_stream() -> IterableDataset:
     fleurs_list: list[IterableDataset] = []
     for lang in low_med_langs:
         ds_f = load_dataset("google/fleurs", lang, split="train", streaming=True, token=hf_token)
+        if "audio" in ds_f.features:
+            ds_f = ds_f.cast_column("audio", Audio(decode=True))
         fleurs_list.append(
             _normalize_to_split_schema(
                 ds_f,
@@ -234,14 +222,13 @@ def _build_asr_stream() -> IterableDataset:
         + [participant_norm, flores_norm]
     )
 
-
-def _build_sign_stream(sign_pool_raw: int = 0) -> IterableDataset:
+def _build_sign_stream(sign_pool_raw:int=0) -> IterableDataset:
     print("Grabbing SignVerse-2M data...")
     sign_raw = load_dataset(
         REPO_ID,
         split="train",
         streaming=True,
-        token=hf_token,
+        token=hf_token
     )
     sign_ds = _normalize_to_split_schema(
         sign_raw,
@@ -267,9 +254,10 @@ def _build_sign_stream(sign_pool_raw: int = 0) -> IterableDataset:
             text_fn=lambda ex: ex.get("text") or "",
             media_ref_fn=lambda ex: ex.get("media_ref") or "",
         )
-        return concatenate_datasets([sign_ds, pool_ds])
-    return sign_ds
 
+        return concatenate_datasets([sign_ds, pool_ds])
+    else:
+        return sign_ds
 
 def _extract_parallel_pair(row: dict[str, Any], cfg_fallback: str = "") -> tuple[str, str, str, str]:
     src_lang = _clean_str(row.get("src_lang"))
@@ -366,32 +354,33 @@ def get_data(streaming: bool = True) -> dict[str, IterableDataset]:
         "parallel": _build_parallel_stream(),
     }
 
-
 def make_splits(
-    raw_stream: IterableDataset,
-    eval_ratio_size: float = 0.2,
-    shuffle_buffer: int = 10000,
-    seed: int = 42,
+    raw_stream:IterableDataset,
+    eval_ratio_size:float=0.2,
+    shuffle_buffer:int=10000,
+    seed:int=42
 ):
-    shuffled = raw_stream.shuffle(buffer_size=shuffle_buffer, seed=seed)
+    shuffled = raw_stream.shuffle(
+        buffer_size=shuffle_buffer,
+        seed=seed
+    )
 
     eval_threshold = int(eval_ratio_size * 100)
 
     eval_stream = shuffled.filter(
         lambda example, idx: (idx % 100) < eval_threshold,
-        with_indices=True,
+        with_indices=True
     )
     train_stream = shuffled.filter(
         lambda example, idx: (idx % 100) >= eval_threshold,
-        with_indices=True,
+        with_indices=True
     )
     return eval_stream, train_stream
 
-
 def build_all_splits(
-    data: dict[str, IterableDataset],
-    eval_ratio_size: float = 0.2,
-    seed: int = 42,
+    data:dict[str, IterableDataset],
+    eval_ratio_size:float=0.2,
+    seed:int=42
 ):
     train_split, eval_split = {}, {}
 
@@ -402,7 +391,7 @@ def build_all_splits(
             seed=seed,
         )
 
-        train_split[name] = train_ds
-        eval_split[name] = eval_ds
+        train_split[name]=train_ds
+        eval_split[name]=eval_ds
 
     return train_split, eval_split

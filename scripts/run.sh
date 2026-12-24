@@ -33,6 +33,7 @@ export HUGGINGFACE_TOKEN="${HUGGINGFACE_TOKEN:-$HF_TOKEN}"
 
 module load uv
 module load python
+uv pip install torchcodec
 uv sync --locked
 if [ -n "$HF_TOKEN_VAL" ]; then
     uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_KEY'])"
