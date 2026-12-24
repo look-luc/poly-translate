@@ -5,7 +5,6 @@ WAXAL_LANG_CODE = {
     "Nyankole": "nyn",
     "Soga": "sog",
     "Akan": "aka",
-    "Ewe": "ewe",
     "Dagbani": "dag",
     "Dagaare": "dga",
     "Ikposo": "kpo",
