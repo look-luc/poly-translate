@@ -8,8 +8,20 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
-from src.data.data import build_all_splits, get_data
+from src.data.data import build_all_splits, decode_audio_bytes_ffmpeg, get_data
 from src.model.model import System
+
+
+def _decode_bytes_to_wav_sr(raw_bytes: bytes, target_sr: int) -> tuple[np.ndarray, int] | None:
+    try:
+        wav, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+        return np.asarray(wav, dtype=np.float32), int(sr)
+    except Exception:
+        decoded = decode_audio_bytes_ffmpeg(raw_bytes, target_sr=target_sr)
+        if decoded is None:
+            return None
+        wav, sr = decoded
+        return np.asarray(wav, dtype=np.float32), int(sr)
 
 
 def _load_audio_16k(
@@ -18,8 +30,14 @@ def _load_audio_16k(
     target_sr: int = 16000,
 ) -> np.ndarray | None:
     try:
+        wav: np.ndarray | None = None
+        sr: int = target_sr
+
         if media_bytes:
-            wav, sr = sf.read(io.BytesIO(bytes(media_bytes)), dtype="float32")
+            res = _decode_bytes_to_wav_sr(bytes(media_bytes), target_sr=target_sr)
+            if res is None:
+                return None
+            wav, sr = res
         elif not media_ref:
             return None
         elif isinstance(media_ref, dict):
@@ -27,24 +45,36 @@ def _load_audio_16k(
                 wav = np.asarray(media_ref["array"], dtype=np.float32)
                 sr = int(media_ref.get("sampling_rate", target_sr))
             elif media_ref.get("bytes") is not None:
-                wav, sr = sf.read(io.BytesIO(media_ref["bytes"]), dtype="float32")
+                res = _decode_bytes_to_wav_sr(bytes(media_ref["bytes"]), target_sr=target_sr)
+                if res is None:
+                    return None
+                wav, sr = res
             elif media_ref.get("path") and os.path.exists(media_ref["path"]):
-                wav, sr = sf.read(media_ref["path"], dtype="float32")
+                wav_raw, sr_raw = sf.read(media_ref["path"], dtype="float32")
+                wav, sr = np.asarray(wav_raw, dtype=np.float32), int(sr_raw)
             else:
                 return None
         elif isinstance(media_ref, (bytes, bytearray)):
-            wav, sr = sf.read(io.BytesIO(media_ref), dtype="float32")
+            res = _decode_bytes_to_wav_sr(bytes(media_ref), target_sr=target_sr)
+            if res is None:
+                return None
+            wav, sr = res
         elif isinstance(media_ref, str):
             if media_ref.startswith(("http://", "https://", "{")) or not os.path.exists(media_ref):
                 return None
-            wav, sr = sf.read(media_ref, dtype="float32")
+            wav_raw, sr_raw = sf.read(media_ref, dtype="float32")
+            wav, sr = np.asarray(wav_raw, dtype=np.float32), int(sr_raw)
         else:
             return None
 
+        if wav is None or wav.size == 0:
+            return None
         if wav.ndim > 1:
             wav = wav.mean(axis=1)
-        if sr != target_sr and len(wav) > 0:
+        if sr != target_sr:
             new_len = int(round(len(wav) * target_sr / sr))
+            if new_len <= 0:
+                return None
             x_old = np.linspace(0.0, 1.0, num=len(wav), endpoint=False)
             x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
             wav = np.interp(x_new, x_old, wav).astype(np.float32)
@@ -156,7 +186,8 @@ def make_collate_fn(system: System, max_length: int = 512, ignore_idx: int = -10
 
     return collate_fn
 
-def main(train:bool, eval_after:bool) -> None:
+
+def main(train: bool, eval_after: bool) -> None:
     raw_data = get_data(streaming=True)
     train_splits, eval_splits = build_all_splits(raw_data, eval_ratio_size=0.2, seed=42)
 
@@ -165,15 +196,29 @@ def main(train:bool, eval_after:bool) -> None:
 
     batch_size = 32
     train_loaders = {
-        split_name: DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+        split_name: DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_fn,
+        )
         for split_name, ds in train_splits.items()
     }
     eval_loaders = {
-        split_name: DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+        split_name: DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_fn,
+        )
         for split_name, ds in eval_splits.items()
     }
 
-    output_dir = os.environ.get("PERSISTENT_OUTPUT_DIR", os.environ.get("LOCAL_OUTPUT_DIR", "./outputs"))
+    output_dir = os.environ.get(
+        "PERSISTENT_OUTPUT_DIR", os.environ.get("LOCAL_OUTPUT_DIR", "./outputs")
+    )
     os.makedirs(output_dir, exist_ok=True)
 
     if train:
