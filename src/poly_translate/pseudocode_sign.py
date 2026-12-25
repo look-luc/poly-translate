@@ -1,0 +1,50 @@
+COLLATE_SIGN_BATCH(BATCH, TOKENIZER, EMBED_LAYER, SIGN_IMAGE_PROCESSOR, NUM_FRAMES, MAX_LENGTH)
+    PREFIX_IDS = []
+    TARGET_IDS = []
+    CLIPS = []
+    VALID_INDICES = []
+
+    FOR IDX, ITEM IN ENUMERATE(BATCH)
+        PROMPT = "[" + ITEM["source"] + " | " + ITEM["language"] + "] "
+        P_IDS = TOKENIZE(PROMPT, MAX_LENGTH / 2, ADD_SPECIAL_TOKENS=TRUE)
+        T_IDS = TOKENIZE(ITEM["text"], MAX_LENGTH / 2, ADD_SPECIAL_TOKENS=FALSE)
+        IF IS_EMPTY(T_IDS)
+            T_IDS = [EOS_TOKEN_ID]
+
+        APPEND(PREFIX_IDS, P_IDS)
+        APPEND(TARGET_IDS, T_IDS)
+
+        FRAMES = DECODE_AND_SAMPLE_VIDEO(ITEM["media_ref"], ITEM["media_bytes"], NUM_FRAMES)
+        IF FRAMES IS NOT NULL
+            APPEND(CLIPS, FRAMES)
+            APPEND(VALID_INDICES, IDX)
+
+    PADDED_PREFIX, PREFIX_MASK = PAD_AND_MASK(PREFIX_IDS, PAD_TOKEN_ID)
+    PADDED_TARGET, LABEL_MASK = PAD_AND_MASK(TARGET_IDS, PAD_TOKEN_ID)
+    PREFIX_EMBEDS = EMBED_NO_GRAD(EMBED_LAYER, PADDED_PREFIX)
+    TARGET_EMBEDS = EMBED_NO_GRAD(EMBED_LAYER, PADDED_TARGET)
+
+    HAS_VALID_VIDEO = LENGTH(VALID_INDICES) > 0
+    FULL_PIXELS = NULL
+    VIDEO_SAMPLE_MASK = ZEROS(LENGTH(BATCH))
+
+    IF HAS_VALID_VIDEO
+        PROC = SIGN_IMAGE_PROCESSOR(CLIPS, RETURN_TENSORS="PT")
+        PIXELS = PROC["pixel_values_videos"]
+        FULL_PIXELS = ZEROS(LENGTH(BATCH), SHAPE(PIXELS)[1:])
+        FOR ROW_I, BATCH_I IN ENUMERATE(VALID_INDICES)
+            FULL_PIXELS[BATCH_I] = PIXELS[ROW_I]
+            VIDEO_SAMPLE_MASK[BATCH_I] = 1
+
+    RETURN {
+        "split_type": ["sign language" FOR _ IN BATCH],
+        "has_valid_video": HAS_VALID_VIDEO,
+        "pixel_values_videos": FULL_PIXELS,
+        "video_sample_mask": VIDEO_SAMPLE_MASK,
+        "prefix_ids": PADDED_PREFIX,
+        "prefix_embeds": PREFIX_EMBEDS,
+        "prefix_mask": PREFIX_MASK,
+        "target_ids": PADDED_TARGET,
+        "target_embeds": TARGET_EMBEDS,
+        "label_mask": LABEL_MASK
+    }
