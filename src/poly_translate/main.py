@@ -179,6 +179,14 @@ def make_collate_fn(
                 clips.append(frames)
                 valid_idx.append(idx)
         padded_prefix, prefix_mask = pad_and_mask(prefix_ids, tokenizer.pad_token_id)
+        padded_target, label_mask = pad_and_mask(target_ids, tokenizer.pad_token_id)
+        with torch.no_grad():
+            prefix_embeds = embed_layer(padded_prefix)
+            target_embeds = embed_layer(padded_target)
+
+        has_valid_video = len(valid_idx) if len(valid_idx) > 0 else 0
+        full_pixels = None
+        video_ample_mask = torch.zeros(len(batch))
 
     def collate_fn(batch: list[dict]) -> dict[str, Any]:
         prefix_id_list: list[torch.Tensor] = []
