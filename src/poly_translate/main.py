@@ -86,53 +86,60 @@ def _load_audio_16k(
 
 def decode_sample_vid(
     media_ref: Any,
-    media_bytes: bytes | None = None,
+    media_bytes: bytes | bytearray | None = None,
     target_frames: int = 16,
     device: str = "cpu",
-):
+) -> torch.Tensor | None:
     decoder: VideoDecoder | None = None
     raw_frames: torch.Tensor | None = None
 
-    if media_bytes:
-        decoder = VideoDecoder(media_bytes, device=device)
-    elif isinstance(media_ref, dict):
-        if media_ref.get("array") is not None:
-            raw_frames = torch.as_tensor(media_ref["array"])
-        elif media_ref.get("bytes") is not None:
-            decoder = VideoDecoder(media_ref["bytes"], device=device)
-        elif media_ref.get("path") and os.path.exists(media_ref["path"]):
-            decoder = VideoDecoder(media_ref["path"], device=device)
-    elif isinstance(media_ref, bytes):
-        decoder = VideoDecoder(media_ref, device=device)
-    elif isinstance(media_ref, str) and os.path.exists(media_ref):
-        decoder = VideoDecoder(media_ref, device=device)
+    try:
+        if media_bytes:
+            decoder = VideoDecoder(bytes(media_bytes), device=device)
+        elif isinstance(media_ref, dict):
+            if media_ref.get("array") is not None:
+                raw_frames = torch.as_tensor(media_ref["array"])
+            elif media_ref.get("bytes") is not None:
+                decoder = VideoDecoder(bytes(media_ref["bytes"]), device=device)
+            elif media_ref.get("path") and os.path.exists(media_ref["path"]):
+                decoder = VideoDecoder(media_ref["path"], device=device)
+        elif isinstance(media_ref, (bytes, bytearray)):
+            decoder = VideoDecoder(bytes(media_ref), device=device)
+        elif isinstance(media_ref, str) and os.path.exists(media_ref):
+            decoder = VideoDecoder(media_ref, device=device)
 
-    if decoder is not None:
-        num_frames = decoder.metadata.num_frames
-        if not num_frames:
-            return None
+        if decoder is not None:
+            num_frames = decoder.metadata.num_frames
+            if not num_frames:
+                return None
+            indices = (
+                torch.linspace(0, num_frames - 1, steps=target_frames)
+                .round()
+                .long()
+                .tolist()
+            )
+            return decoder.get_frames_at(indices).data
 
-        indices = torch.linspace(0, num_frames - 1, steps=target_frames).round().long().tolist()
-        # Only decodes the exact target frames -> shape: (target_frames, C, H, W)
-        return decoder.get_frames_at(indices).data
-
-    if raw_frames is not None:
-        if len(raw_frames) == 0:
-            return None
-
-        indices = torch.linspace(0, len(raw_frames) - 1, steps=target_frames).round().long()
-        return raw_frames[indices]
+        if raw_frames is not None:
+            if raw_frames.numel() == 0:
+                return None
+            indices = torch.linspace(0, len(raw_frames) - 1, steps=target_frames).round().long()
+            return raw_frames[indices]
+    except Exception as exc:
+        print(f"Warning: failed to decode sign video ref ({media_ref!r}): {exc}")
+        return None
 
     return None
 
+
 def pad_and_mask(
     sequences: list[list[int] | torch.Tensor],
-    pad_token_id: int
-)-> tuple[torch.Tensor, torch.Tensor]:
+    pad_token_id: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     tensors = [torch.as_tensor(seq, dtype=torch.long) for seq in sequences]
     padded = pad_sequence(tensors, batch_first=True, padding_value=pad_token_id)
 
-    lengths = torch.tensor([len(seq) for seq in tensors], dtype=torch.long)
+    lengths = torch.tensor([t.numel() for t in tensors], dtype=torch.long)
     mask = (torch.arange(padded.size(1)).unsqueeze(0) < lengths.unsqueeze(1)).long()
 
     return padded, mask
@@ -150,45 +157,83 @@ def make_collate_fn(
     embed_layer = system.llm_model.get_input_embeddings()
     embed_device = embed_layer.weight.device
     target_sr = int(getattr(system.asr_feature_extractor, "sampling_rate", 16000))
+    num_frames = int(getattr(system.sign_video_model.config, "num_frames", 16))
+    half_max_len = max(1, max_length // 2)
 
-    def collate_sign_batch(
-        batch,
-        tokenizer,
-        embed_layer,
-        sign_img_processor,
-        num_frames,
-        max_len
-    ):
-        prefix_ids = []
-        target_ids = []
-        clips = []
-        valid_idx = []
+    def _encode_text_ids(prompt: str, target: str) -> tuple[list[int], list[int]]:
+        p_ids = tokenizer(
+            prompt, truncation=True, max_length=half_max_len, add_special_tokens=True
+        )["input_ids"]
+        t_ids = tokenizer(
+            target, truncation=True, max_length=half_max_len, add_special_tokens=False
+        )["input_ids"]
+        if not t_ids:
+            t_ids = [int(tokenizer.eos_token_id)]
+        return list(p_ids), list(t_ids)
+
+    def collate_sign_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        prefix_id_list: list[list[int]] = []
+        target_id_list: list[list[int]] = []
+        clips: list[torch.Tensor] = []
+        valid_idx: list[int] = []
 
         for idx, item in enumerate(batch):
-            prompt = f"[{item['source']}] | {item['language']}]"
-            p_ids = tokenizer.tokenize(prompt, max_len / 2, add_special_tokens=True)
-            t_ids = tokenizer.tokenize(item["text"], max_len / 2, add_special_tokens=False)
-            if not t_ids:
-                t_ids = [tokenizer.eos_token_id]
+            prompt = f"[{item['source']} | {item['language']}] "
+            p_ids, t_ids = _encode_text_ids(prompt, item["text"])
+            prefix_id_list.append(p_ids)
+            target_id_list.append(t_ids)
 
-            prefix_ids.append(p_ids)
-            target_ids.append(t_ids)
-
-            frames = decode_sample_vid(item["media_ref"], item["media_bytes"], num_frames)
-            if frames is not None:
+            frames = decode_sample_vid(
+                item.get("media_ref"),
+                media_bytes=item.get("media_bytes"),
+                target_frames=num_frames,
+            )
+            if frames is not None and frames.numel() > 0:
                 clips.append(frames)
                 valid_idx.append(idx)
-        padded_prefix, prefix_mask = pad_and_mask(prefix_ids, tokenizer.pad_token_id)
-        padded_target, label_mask = pad_and_mask(target_ids, tokenizer.pad_token_id)
+
+        padded_prefix, prefix_mask = pad_and_mask(prefix_id_list, tokenizer.pad_token_id)
+        padded_target, label_mask = pad_and_mask(target_id_list, tokenizer.pad_token_id)
+
         with torch.no_grad():
-            prefix_embeds = embed_layer(padded_prefix)
-            target_embeds = embed_layer(padded_target)
+            prefix_embeds = embed_layer(padded_prefix.to(embed_device)).detach().cpu()
+            target_embeds = embed_layer(padded_target.to(embed_device)).detach().cpu()
 
-        has_valid_video = len(valid_idx) if len(valid_idx) > 0 else 0
-        full_pixels = None
-        video_ample_mask = torch.zeros(len(batch))
+        has_valid_video = bool(valid_idx)
+        full_pixels: torch.Tensor | None = None
+        video_sample_mask = torch.zeros(len(batch), dtype=torch.long)
 
-    def collate_fn(batch: list[dict]) -> dict[str, Any]:
+        if has_valid_video:
+            proc = system.sign_image_processor(clips, return_tensors="pt")
+            pixels = proc.get("pixel_values_videos") or proc.get("pixel_values")
+            if pixels is not None:
+                full_pixels = torch.zeros(
+                    (len(batch), *pixels.shape[1:]),
+                    dtype=pixels.dtype,
+                )
+                for row_i, batch_i in enumerate(valid_idx):
+                    full_pixels[batch_i] = pixels[row_i].cpu()
+                    video_sample_mask[batch_i] = 1
+            else:
+                has_valid_video = False
+
+        return {
+            "split_type": ["sign language" for _ in batch],
+            "has_valid_video": has_valid_video,
+            "pixel_values_videos": full_pixels,
+            "video_sample_mask": video_sample_mask,
+            "prefix_ids": padded_prefix,
+            "prefix_embeds": prefix_embeds,
+            "prefix_mask": prefix_mask,
+            "target_ids": padded_target,
+            "target_embeds": target_embeds,
+            "label_mask": label_mask,
+        }
+
+    def collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        if batch and all(item.get("split_type") == "sign language" for item in batch):
+            return collate_sign_fn(batch)
+
         prefix_id_list: list[torch.Tensor] = []
         target_id_list: list[torch.Tensor] = []
         split_types: list[str] = []
@@ -201,16 +246,7 @@ def make_collate_fn(
             split_types.append(split_type)
 
             prompt = f"[{item['source']} | {item['language']}] "
-            target = item["text"]
-
-            p_ids = tokenizer(
-                prompt, truncation=True, max_length=max_length // 2, add_special_tokens=True
-            )["input_ids"]
-            t_ids = tokenizer(
-                target, truncation=True, max_length=max_length // 2, add_special_tokens=False
-            )["input_ids"]
-            if not t_ids:
-                t_ids = [tokenizer.eos_token_id]
+            p_ids, t_ids = _encode_text_ids(prompt, item["text"])
 
             prefix_id_list.append(torch.tensor(p_ids, dtype=torch.long))
             target_id_list.append(torch.tensor(t_ids, dtype=torch.long))
@@ -324,8 +360,8 @@ def main(train: bool, eval_after: bool) -> None:
         system.train(
             data=train_loaders,
             batch_size=batch_size,
-            unfreeze_top_asr = True,
-            unfreeze_top_sign = True,
+            unfreeze_top_asr=True,
+            unfreeze_top_sign=True,
             grad_accum_steps=grad_accum_steps,
             eval_loaders=None,
             eval_every_epoch=True,

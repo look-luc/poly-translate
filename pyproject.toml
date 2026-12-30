@@ -21,6 +21,7 @@ dependencies = [
     "pillow>=13.0.0",
     "accelerate>=1.16.0",
     "torchcodec>=1.0.0",
+    "torchmetrics>=1.9.0",
 ]
 
 [project.optional-dependencies]

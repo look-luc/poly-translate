@@ -1,11 +1,14 @@
 from typing import Any
 
+import evaluate
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from pandas import DataFrame, Series
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader
+from torchmetrics.functional.text import edit_distance
+from torchmetrics.text import BLEUScore, CHRFScore, SacreBLEUScore
 from transformers import (
     AutoFeatureExtractor,
     AutoModelForMultimodalLM,
@@ -308,7 +311,7 @@ class System:
         else:
             raise ValueError(f"Unsupported training data type: {type(data)}")
 
-        use_autocast = self.device == "cuda"
+        use_autocast = self.device if self.device == "cuda" else "cpu"
         step_losses: list[float] = []
 
         for epoch in range(epochs):
@@ -324,6 +327,10 @@ class System:
                         device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
                     ):
                         if split_name.lower() == "asr" and batch.get("has_valid_audio") is False:
+                            continue
+                        if split_name.lower() == "sign language" and (
+                            batch.get("has_valid_video") is False or batch.get("pixel_values_videos") is None
+                        ):
                             continue
 
                         if split_name == "default":
@@ -512,7 +519,7 @@ class System:
         self,
         batch,
         batch_size,
-        sign_pool_stride
+        sign_pool_stride,
     ):
         vid_in = batch["pixel_values_videos"].to(self.device)
         vid_out = self.sign_video_model(pixel_values=vid_in)
@@ -520,7 +527,15 @@ class System:
         sign_pooled = self._pool_mean_time(vid_out.last_hidden_state, sign_pool_stride)
         sign_embeds = self.sign_projector(sign_pooled)
 
-        sign_mask = torch.ones((batch_size, sign_embeds.shape[1]), device=self.device)
+        actual_bs = sign_embeds.shape[0] if batch_size is None else batch_size
+        sample_mask = batch.get("video_sample_mask")
+        if sample_mask is not None:
+            sample_mask = sample_mask.to(device=self.device, dtype=torch.long).view(actual_bs, 1)
+            sign_mask = sample_mask.expand(actual_bs, sign_embeds.shape[1])
+        else:
+            sign_mask = torch.ones(
+                (actual_bs, sign_embeds.shape[1]), device=self.device, dtype=torch.long
+            )
 
         return sign_embeds, sign_mask
 
@@ -643,6 +658,122 @@ class System:
         if self.text_to_pose_model is not None:
             self.text_to_pose_model.train(is_train)
 
+    @staticmethod
+    def _compute_text_metrics(hypothesis, references, split_name):
+        if len(hypothesis) == 0:
+            return {
+                "chrf++": 0.0,
+                "bleu": 0.0,
+                "norm_edit_sim": 0.0
+            }
+        chrfpp = CHRFScore(n_word_order=2)
+        chrfpp_score = chrfpp(hypothesis, references)
+
+        bleu = BLEUScore(n_gram=4, smooth=False)
+        bleu_score = bleu(hypothesis, references).item()
+
+        edit_sims = []
+        for hyp, ref in zip(hypothesis, references):
+            dist = edit_distance(hyp, ref, substitution_cost=1, reduction="mean")
+            denom = max(len(hyp), len(ref), 1)
+            edit_sims.append(1.0 - (dist / denom))
+
+        metrics = {
+            "samples": len(hypothesis),
+            "chrfpp": chrfpp_score,
+            "bleu": bleu_score,
+            "norm_edit_sim": torch.mean(torch.Tensor(edit_sims)),
+        }
+
+        if split_name.lower() == "asr":
+            wer_metric = evaluate.load("wer")
+            cer_metric = evaluate.load("cer")
+
+            metrics["wer"] =  wer_metric.compute(
+                predictions=hypothesis,
+                references=references
+            )
+            metrics["cer"] =  cer_metric.compute(
+                predictions=hypothesis,
+                references=references
+            )
+
+        return metrics
+
+    def _generate_ror_batch(
+        self,
+        system,
+        batch,
+        split_name,
+        max_new_tokens
+    ):
+        prefix_embeds = (
+            batch["prefix_embeds"].to(self.device)
+            if batch.get("prefix_embeds") is not None
+            else self.llm_model.get_input_embedding(
+                batch["prefix_ids"].to(self.llm_model.get_input_embeddings().weight.device)
+            )
+        )
+
+        prefix_mask = (
+            batch["prefix_mask"].to(self.device)
+            if batch.get("prefix_mask") is not None
+            else None
+        )
+
+    @staticmethod
+    def _aggregate_global_eval(
+        metrics_by_split: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        #nll is Negative Log-Likelihood which measures the total "surprise" or joint probability of an entire sequence of tokens
+        global_nll_sum = 0.0
+        global_tokens = 0
+        global_loss_sum = 0.0
+        global_batches = 0
+        global_pose_loss_sum = 0.0
+        global_pose_batches = 0
+        split_nlls: list[float] = []
+
+        for split_name, stats in metrics_by_split.items():
+            if split_name == "overall":
+                continue
+            batches = int(stats.get("batches", 0))
+            valid_tokens = int(stats.get("valid_tokens", 0))
+            nll_sum = float(stats.get("nll_sum", 0.0))
+            avg_loss = float(stats.get("avg_loss", 0.0))
+            token_nll = float(stats.get("token_nll", 0.0))
+
+            global_nll_sum += nll_sum
+            global_tokens += valid_tokens
+            global_loss_sum += avg_loss * batches
+            global_batches += batches
+            if batches > 0:
+                split_nlls.append(token_nll)
+
+            pose_batches = int(stats.get("pose_batches", 0))
+            if pose_batches > 0:
+                global_pose_loss_sum += float(stats.get("pose_loss_sum", 0.0))
+                global_pose_batches += pose_batches
+
+        micro_nll = global_nll_sum / max(global_tokens, 1)
+        micro_ppl = float(torch.exp(torch.tensor(min(micro_nll, 20.0))).item())
+        macro_nll = sum(split_nlls) / max(len(split_nlls), 1)
+        macro_ppl = float(torch.exp(torch.tensor(min(macro_nll, 20.0))).item())
+
+        summary: dict[str, Any] = {
+            "splits_evaluated": len(split_nlls),
+            "batches": global_batches,
+            "total_valid_tokens": global_tokens,
+            "avg_loss": global_loss_sum / max(global_batches, 1),
+            "micro_token_nll": micro_nll,
+            "micro_perplexity": micro_ppl,
+            "macro_token_nll": macro_nll,
+            "macro_perplexity": macro_ppl,
+        }
+        if global_pose_batches > 0:
+            summary["mean_pose_loss"] = global_pose_loss_sum / global_pose_batches
+        return summary
+
     def evaluate_split(
         self,
         eval_loader: DataLoader,
@@ -651,8 +782,10 @@ class System:
         ignore_idx: int = -100,
     ) -> dict[str, Any]:
         total_loss = 0.0
-        total_nll = 0.0
+        total_nll_sum = 0.0
         total_valid_tokens = 0
+        pose_loss_sum = 0.0
+        pose_batches = 0
         batch_count = 0
         use_autocast = self.device == "cuda"
 
@@ -663,6 +796,13 @@ class System:
                 for batch in eval_loader:
                     if max_batches is not None and batch_count >= max_batches:
                         break
+                    if split_name.lower() == "asr" and batch.get("has_valid_audio") is False:
+                        continue
+                    if split_name.lower() == "sign language" and (
+                        batch.get("has_valid_video") is False
+                        or batch.get("pixel_values_videos") is None
+                    ):
+                        continue
 
                     loss, outputs, labels = self.route_dataset_batch(
                         dataset_key=split_name,
@@ -671,23 +811,39 @@ class System:
                     )
 
                     valid_tokens = int((labels != ignore_idx).sum().item())
-                    safe_tokens = max(valid_tokens, 1)
+                    loss_val = float(loss.item())
+                    nll_val = float(outputs.loss.item())
 
-                    total_loss += float(loss.item())
-                    total_nll += float(outputs.loss.item()) * safe_tokens
-                    total_valid_tokens += safe_tokens
+                    total_loss += loss_val
+                    if valid_tokens > 0:
+                        total_nll_sum += nll_val * valid_tokens
+                        total_valid_tokens += valid_tokens
+
+                    if (
+                        split_name.lower() == "sign language"
+                        and self.text_to_pose_model is not None
+                        and batch.get("target_pose") is not None
+                        and batch.get("pose_input") is not None
+                    ):
+                        pose_loss_sum += max(loss_val - nll_val, 0.0)
+                        pose_batches += 1
+
                     batch_count += 1
 
         avg_batch_loss = total_loss / max(batch_count, 1)
-        avg_token_nll = total_nll / max(total_valid_tokens, 1)
+        avg_token_nll = total_nll_sum / max(total_valid_tokens, 1)
         perplexity = float(torch.exp(torch.tensor(min(avg_token_nll, 20.0))).item())
 
         return {
             "split": split_name,
             "batches": batch_count,
+            "valid_tokens": total_valid_tokens,
+            "nll_sum": total_nll_sum,
             "avg_loss": avg_batch_loss,
             "token_nll": avg_token_nll,
             "perplexity": perplexity,
+            "pose_loss_sum": pose_loss_sum,
+            "pose_batches": pose_batches,
         }
 
     def run_eval(
@@ -711,8 +867,11 @@ class System:
             if prev_training:
                 self.set_training_mode(True)
 
+        metrics_by_split["overall"] = self._aggregate_global_eval(metrics_by_split)
+
         if save_path is not None:
             import json
+
             with open(save_path, "w", encoding="utf-8") as f:
                 json.dump(metrics_by_split, f, indent=2)
 
