@@ -321,21 +321,49 @@ def make_collate_fn(
     return collate_fn
 
 
-def main(train: bool, eval_after: bool) -> None:
+def main(
+    train: bool,
+    eval_after: bool,
+    batch_size: int = 4,
+    grad_accum_steps: int = 8,
+    epochs: int = 1,
+    lr: float = 3e-4,
+    max_batches_per_split: int | None = 200,
+    max_gen_batches_per_split: int | None = 50,
+    max_new_tokens: int = 128,
+    eval_ratio_size: float = 0.2,
+    num_workers: int = 0,
+) -> None:
+    banner = (
+        "=== Run Config ===\n"
+        f"  train                 : {train}\n"
+        f"  eval                  : {eval_after}\n"
+        f"  batch_size            : {batch_size}\n"
+        f"  grad_accum_steps      : {grad_accum_steps}\n"
+        f"  epochs                : {epochs}\n"
+        f"  lr                    : {lr}\n"
+        f"  max_batches_per_split : {max_batches_per_split}\n"
+        f"  max_gen_batches       : {max_gen_batches_per_split}\n"
+        f"  max_new_tokens        : {max_new_tokens}\n"
+        f"  eval_ratio_size       : {eval_ratio_size}\n"
+        f"  num_workers           : {num_workers}\n"
+        "=================="
+    )
+    print(banner)
     raw_data = get_data(streaming=True)
-    train_splits, eval_splits = build_all_splits(raw_data, eval_ratio_size=0.2, seed=42)
+    train_splits, eval_splits = build_all_splits(
+        raw_data, eval_ratio_size=eval_ratio_size, seed=42
+    )
 
     system = System()
     collate_fn = make_collate_fn(system)
 
-    batch_size = 4
-    grad_accum_steps = 8
     train_loaders = {
         split_name: DataLoader(
             ds,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=0,
+            num_workers=num_workers,
             collate_fn=collate_fn,
         )
         for split_name, ds in train_splits.items()
@@ -345,7 +373,7 @@ def main(train: bool, eval_after: bool) -> None:
             ds,
             batch_size=batch_size,
             shuffle=False,
-            num_workers=0,
+            num_workers=num_workers,
             collate_fn=collate_fn,
         )
         for split_name, ds in eval_splits.items()
@@ -360,17 +388,23 @@ def main(train: bool, eval_after: bool) -> None:
         system.train(
             data=train_loaders,
             batch_size=batch_size,
+            lr=lr,
             unfreeze_top_asr=True,
             unfreeze_top_sign=True,
             grad_accum_steps=grad_accum_steps,
+            epochs=epochs,
             eval_loaders=None,
+            eval_max_batches=max_batches_per_split,
+            eval_save_path=os.path.join(output_dir, "epoch_eval_metrics.json"),
             eval_every_epoch=True,
         )
 
     if eval_after:
         metrics = system.run_eval(
             eval_loaders=eval_loaders,
-            max_batches_per_split=200,
+            max_batches_per_split=max_batches_per_split,
+            max_gen_batches_per_split=max_gen_batches_per_split,
+            max_new_tokens=max_new_tokens,
             save_path=os.path.join(output_dir, "final_eval_metrics.json"),
         )
         print("Eval metrics:", metrics)

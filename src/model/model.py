@@ -659,67 +659,169 @@ class System:
             self.text_to_pose_model.train(is_train)
 
     @staticmethod
-    def _compute_text_metrics(hypothesis, references, split_name):
-        if len(hypothesis) == 0:
+    def _compute_text_metrics(
+        hypotheses: list[str],
+        references: list[str],
+        split_name: str,
+    ) -> dict[str, Any]:
+        if len(hypotheses) == 0:
             return {
+                "samples": 0,
                 "chrf++": 0.0,
                 "bleu": 0.0,
-                "norm_edit_sim": 0.0
+                "norm_edit_sim": 0.0,
             }
+
+        refs_nested = [[r] for r in references]
+
         chrfpp = CHRFScore(n_word_order=2)
-        chrfpp_score = chrfpp(hypothesis, references)
+        chrfpp_score = float(chrfpp(hypotheses, refs_nested).item())
 
         bleu = BLEUScore(n_gram=4, smooth=False)
-        bleu_score = bleu(hypothesis, references).item()
+        bleu_score = float(bleu(hypotheses, refs_nested).item())
 
-        edit_sims = []
-        for hyp, ref in zip(hypothesis, references):
-            dist = edit_distance(hyp, ref, substitution_cost=1, reduction="mean")
+        edit_sims: list[float] = []
+        for hyp, ref in zip(hypotheses, references):
+            dist = float(edit_distance([list(hyp)], [list(ref)]).item())
             denom = max(len(hyp), len(ref), 1)
             edit_sims.append(1.0 - (dist / denom))
 
-        metrics = {
-            "samples": len(hypothesis),
-            "chrfpp": chrfpp_score,
+        metrics: dict[str, Any] = {
+            "samples": len(hypotheses),
+            "chrf++": chrfpp_score,
             "bleu": bleu_score,
-            "norm_edit_sim": torch.mean(torch.Tensor(edit_sims)),
+            "norm_edit_sim": sum(edit_sims) / max(len(edit_sims), 1),
         }
 
         if split_name.lower() == "asr":
             wer_metric = evaluate.load("wer")
             cer_metric = evaluate.load("cer")
-
-            metrics["wer"] =  wer_metric.compute(
-                predictions=hypothesis,
-                references=references
+            metrics["wer"] = float(
+                wer_metric.compute(predictions=hypotheses, references=references)
             )
-            metrics["cer"] =  cer_metric.compute(
-                predictions=hypothesis,
-                references=references
+            metrics["cer"] = float(
+                cer_metric.compute(predictions=hypotheses, references=references)
             )
 
         return metrics
 
-    def _generate_ror_batch(
+    def generate_for_batch(
         self,
-        system,
-        batch,
-        split_name,
-        max_new_tokens
-    ):
-        prefix_embeds = (
-            batch["prefix_embeds"].to(self.device)
-            if batch.get("prefix_embeds") is not None
-            else self.llm_model.get_input_embedding(
-                batch["prefix_ids"].to(self.llm_model.get_input_embeddings().weight.device)
-            )
-        )
+        batch: dict[str, Any],
+        split_name: str,
+        max_new_tokens: int = 128,
+        audio_pool_stride: int = 4,
+        sign_pool_stride: int = 2,
+    ) -> tuple[list[str], list[str]]:
+        embed_layer = self.llm_model.get_input_embeddings()
+        embed_device = embed_layer.weight.device
 
-        prefix_mask = (
-            batch["prefix_mask"].to(self.device)
-            if batch.get("prefix_mask") is not None
-            else None
+        prefix_ids = batch["prefix_ids"].to(embed_device)
+        actual_batch_size = prefix_ids.shape[0]
+
+        with torch.no_grad():
+            prefix_embeds = (
+                batch["prefix_embeds"].to(self.device)
+                if batch.get("prefix_embeds") is not None
+                else embed_layer(prefix_ids).to(self.device)
+            )
+
+        if batch.get("prefix_mask") is not None:
+            prefix_mask = batch["prefix_mask"].to(
+                device=self.device, dtype=torch.long
+            )
+        else:
+            prefix_mask = torch.ones(
+                (actual_batch_size, prefix_embeds.shape[1]),
+                device=self.device,
+                dtype=torch.long,
+            )
+
+        route_lower = split_name.lower()
+        if route_lower == "asr" and batch.get("audio_input_features") is not None:
+            audio_embeds, audio_mask = self.encode_asr_model(batch, audio_pool_stride)
+            if audio_mask is None:
+                audio_mask = torch.ones(
+                    (actual_batch_size, audio_embeds.shape[1]),
+                    device=self.device,
+                    dtype=torch.long,
+                )
+            else:
+                audio_mask = audio_mask.to(device=self.device, dtype=torch.long)
+        else:
+            audio_embeds = torch.zeros(
+                (actual_batch_size, 0, self.llm_hidden_dim),
+                dtype=prefix_embeds.dtype,
+                device=self.device,
+            )
+            audio_mask = torch.zeros(
+                (actual_batch_size, 0),
+                dtype=torch.long,
+                device=self.device,
+            )
+
+        if route_lower == "sign language" and batch.get("pixel_values_videos") is not None:
+            sign_embeds, sign_mask = self.encode_for_sign_model(
+                batch, actual_batch_size, sign_pool_stride
+            )
+            if sign_mask is None:
+                sign_mask = torch.ones(
+                    (actual_batch_size, sign_embeds.shape[1]),
+                    device=self.device,
+                    dtype=torch.long,
+                )
+            else:
+                sign_mask = sign_mask.to(device=self.device, dtype=torch.long)
+        else:
+            sign_embeds = torch.zeros(
+                (actual_batch_size, 0, self.llm_hidden_dim),
+                dtype=prefix_embeds.dtype,
+                device=self.device,
+            )
+            sign_mask = torch.zeros(
+                (actual_batch_size, 0),
+                dtype=torch.long,
+                device=self.device,
+            )
+
+        prompt_embeds = torch.cat(
+            [prefix_embeds, audio_embeds, sign_embeds], dim=1
         )
+        prompt_mask = torch.cat(
+            [prefix_mask, audio_mask, sign_mask], dim=1
+        )
+        prompt_len = prompt_embeds.shape[1]
+
+        tokenizer = getattr(self.llm_processor, "tokenizer", self.llm_processor)
+        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+        eos_id = tokenizer.eos_token_id
+
+        prev_use_cache = getattr(self.llm_model.config, "use_cache", None)
+        if prev_use_cache is not None:
+            self.llm_model.config.use_cache = True
+
+        try:
+            with torch.no_grad():
+                gen_ids = self.llm_model.generate(
+                    inputs_embeds=prompt_embeds,
+                    attention_mask=prompt_mask,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=pad_id,
+                    eos_token_id=eos_id,
+                )
+        finally:
+            if prev_use_cache is not None:
+                self.llm_model.config.use_cache = prev_use_cache
+
+        if gen_ids.ndim == 2 and gen_ids.shape[1] >= prompt_len and gen_ids.shape[1] > max_new_tokens:
+            new_ids = gen_ids[:, prompt_len:]
+        else:
+            new_ids = gen_ids
+
+        hyps = tokenizer.batch_decode(new_ids, skip_special_tokens=True)
+        refs = tokenizer.batch_decode(batch["target_ids"], skip_special_tokens=True)
+        return [h.strip() for h in hyps], [r.strip() for r in refs]
 
     @staticmethod
     def _aggregate_global_eval(
@@ -775,104 +877,181 @@ class System:
         return summary
 
     def evaluate_split(
-        self,
-        eval_loader: DataLoader,
-        split_name: str,
-        max_batches: int | None = None,
-        ignore_idx: int = -100,
-    ) -> dict[str, Any]:
-        total_loss = 0.0
-        total_nll_sum = 0.0
-        total_valid_tokens = 0
-        pose_loss_sum = 0.0
-        pose_batches = 0
-        batch_count = 0
-        use_autocast = self.device == "cuda"
+            self,
+            eval_loader: DataLoader,
+            split_name: str,
+            max_batches: int | None = None,
+            max_gen_batches: int | None = 50,
+            max_new_tokens: int = 128,
+            ignore_idx: int = -100,
+            audio_pool_stride: int = 4,
+            sign_pool_stride: int = 2,
+        ) -> dict[str, Any]:
+            total_loss = 0.0
+            total_nll_sum = 0.0
+            total_valid_tokens = 0
+            pose_loss_sum = 0.0
+            pose_batches = 0
+            batch_count = 0
+            use_autocast = self.device == "cuda"
 
-        with torch.no_grad():
-            with torch.autocast(
-                device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
-            ):
-                for batch in eval_loader:
-                    if max_batches is not None and batch_count >= max_batches:
-                        break
-                    if split_name.lower() == "asr" and batch.get("has_valid_audio") is False:
-                        continue
-                    if split_name.lower() == "sign language" and (
-                        batch.get("has_valid_video") is False
-                        or batch.get("pixel_values_videos") is None
-                    ):
-                        continue
+            with torch.no_grad():
+                with torch.autocast(
+                    device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
+                ):
+                    for batch in eval_loader:
+                        if max_batches is not None and batch_count >= max_batches:
+                            break
+                        if split_name.lower() == "asr" and batch.get("has_valid_audio") is False:
+                            continue
+                        if split_name.lower() == "sign language" and (
+                            batch.get("has_valid_video") is False
+                            or batch.get("pixel_values_videos") is None
+                        ):
+                            continue
 
-                    loss, outputs, labels = self.route_dataset_batch(
-                        dataset_key=split_name,
-                        batch=batch,
-                        ignore_idx=ignore_idx,
-                    )
+                        loss, outputs, labels = self.route_dataset_batch(
+                            dataset_key=split_name,
+                            batch=batch,
+                            ignore_idx=ignore_idx,
+                        )
 
-                    valid_tokens = int((labels != ignore_idx).sum().item())
-                    loss_val = float(loss.item())
-                    nll_val = float(outputs.loss.item())
+                        valid_tokens = int((labels != ignore_idx).sum().item())
+                        loss_val = float(loss.item())
+                        nll_val = float(outputs.loss.item())
 
-                    total_loss += loss_val
-                    if valid_tokens > 0:
-                        total_nll_sum += nll_val * valid_tokens
-                        total_valid_tokens += valid_tokens
+                        total_loss += loss_val
+                        if valid_tokens > 0:
+                            total_nll_sum += nll_val * valid_tokens
+                            total_valid_tokens += valid_tokens
 
-                    if (
-                        split_name.lower() == "sign language"
-                        and self.text_to_pose_model is not None
-                        and batch.get("target_pose") is not None
-                        and batch.get("pose_input") is not None
-                    ):
-                        pose_loss_sum += max(loss_val - nll_val, 0.0)
-                        pose_batches += 1
+                        if (
+                            split_name.lower() == "sign language"
+                            and self.text_to_pose_model is not None
+                            and batch.get("target_pose") is not None
+                            and batch.get("pose_input") is not None
+                        ):
+                            pose_loss_sum += max(loss_val - nll_val, 0.0)
+                            pose_batches += 1
 
-                    batch_count += 1
+                        batch_count += 1
 
-        avg_batch_loss = total_loss / max(batch_count, 1)
-        avg_token_nll = total_nll_sum / max(total_valid_tokens, 1)
-        perplexity = float(torch.exp(torch.tensor(min(avg_token_nll, 20.0))).item())
+            avg_batch_loss = total_loss / max(batch_count, 1)
+            avg_token_nll = total_nll_sum / max(total_valid_tokens, 1)
+            perplexity = float(torch.exp(torch.tensor(min(avg_token_nll, 20.0))).item())
 
-        return {
-            "split": split_name,
-            "batches": batch_count,
-            "valid_tokens": total_valid_tokens,
-            "nll_sum": total_nll_sum,
-            "avg_loss": avg_batch_loss,
-            "token_nll": avg_token_nll,
-            "perplexity": perplexity,
-            "pose_loss_sum": pose_loss_sum,
-            "pose_batches": pose_batches,
-        }
+            effective_gen_cap = max_gen_batches
+            if max_batches is not None and effective_gen_cap is not None:
+                effective_gen_cap = min(max_batches, effective_gen_cap)
+
+            all_hyps: list[str] = []
+            all_refs: list[str] = []
+            gen_batches = 0
+
+            with torch.no_grad():
+                with torch.autocast(
+                    device_type="cuda", dtype=torch.bfloat16, enabled=use_autocast
+                ):
+                    for batch in eval_loader:
+                        if effective_gen_cap is not None and gen_batches >= effective_gen_cap:
+                            break
+                        if split_name.lower() == "asr" and batch.get("has_valid_audio") is False:
+                            continue
+                        if split_name.lower() == "sign language" and (
+                            batch.get("has_valid_video") is False
+                            or batch.get("pixel_values_videos") is None
+                        ):
+                            continue
+
+                        hyps, refs = self.generate_for_batch(
+                            batch=batch,
+                            split_name=split_name,
+                            max_new_tokens=max_new_tokens,
+                            audio_pool_stride=audio_pool_stride,
+                            sign_pool_stride=sign_pool_stride,
+                        )
+                        all_hyps.extend(hyps)
+                        all_refs.extend(refs)
+                        gen_batches += 1
+
+            text_metrics = self._compute_text_metrics(all_hyps, all_refs, split_name)
+
+            result: dict[str, Any] = {
+                "split": split_name,
+                "batches": batch_count,
+                "gen_batches": gen_batches,
+                "valid_tokens": total_valid_tokens,
+                "nll_sum": total_nll_sum,
+                "avg_loss": avg_batch_loss,
+                "token_nll": avg_token_nll,
+                "perplexity": perplexity,
+                "pose_loss_sum": pose_loss_sum,
+                "pose_batches": pose_batches,
+                "hypotheses": all_hyps,
+                "references": all_refs,
+            }
+            result.update(text_metrics)
+            return result
 
     def run_eval(
         self,
         eval_loaders: dict[str, DataLoader],
         max_batches_per_split: int | None = 200,
+        max_gen_batches_per_split: int | None = 50,
+        max_new_tokens: int = 128,
         save_path: str | None = None,
     ) -> dict[str, dict[str, Any]]:
         prev_training = self.llm_model.training
         self.set_training_mode(False)
 
         metrics_by_split: dict[str, dict[str, Any]] = {}
+        corpus_hyps: list[str] = []
+        corpus_refs: list[str] = []
+
         try:
             for split_name, eval_loader in eval_loaders.items():
-                metrics_by_split[split_name] = self.evaluate_split(
+                split_metrics = self.evaluate_split(
                     eval_loader=eval_loader,
                     split_name=split_name,
                     max_batches=max_batches_per_split,
+                    max_gen_batches=max_gen_batches_per_split,
+                    max_new_tokens=max_new_tokens,
+                )
+                metrics_by_split[split_name] = split_metrics
+                corpus_hyps.extend(split_metrics.get("hypotheses", []))
+                corpus_refs.extend(split_metrics.get("references", []))
+                print(
+                    f"[eval:{split_name}] nll={split_metrics['token_nll']:.4f} "
+                    f"ppl={split_metrics['perplexity']:.2f} "
+                    f"chrF++={split_metrics['chrf++']:.4f} "
+                    f"BLEU={split_metrics['bleu']:.4f}"
                 )
         finally:
             if prev_training:
                 self.set_training_mode(True)
 
-        metrics_by_split["overall"] = self._aggregate_global_eval(metrics_by_split)
+        overall = self._aggregate_global_eval(metrics_by_split)
+        corpus_refs_nested = [[r] for r in corpus_refs]
+        overall["corpus_chrfpp"] = (
+            float(CHRFScore(n_word_order=2)(corpus_hyps, corpus_refs_nested).item())
+            if corpus_hyps
+            else 0.0
+        )
+        overall["corpus_bleu"] = (
+            float(BLEUScore(n_gram=4, smooth=False)(corpus_hyps, corpus_refs_nested).item())
+            if corpus_hyps
+            else 0.0
+        )
+        metrics_by_split["overall"] = overall
 
         if save_path is not None:
             import json
 
+            serializable = {
+                k: {kk: vv for kk, vv in v.items() if kk not in ("hypotheses", "references")}
+                for k, v in metrics_by_split.items()
+            }
             with open(save_path, "w", encoding="utf-8") as f:
-                json.dump(metrics_by_split, f, indent=2)
+                json.dump(serializable, f, indent=2)
 
         return metrics_by_split
